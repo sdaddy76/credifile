@@ -3923,7 +3923,7 @@ export default function PraticaDetailPage() {
                                     </span>
                                   </label>
                                   <p className="mt-1 text-[11px] text-emerald-800">
-                                    Invia al collaboratore i documenti, le informazioni di analisi e la situazione finanziamenti per {pb.banks?.nome}. Il report è facoltativo; lo stato della banca non viene modificato. Non è necessaria l’email principale della banca.
+                                    Invia al collaboratore tutti i documenti della pratica tramite link di apertura e download, comprese le checklist delle altre banche, e la situazione finanziamenti. Il report è facoltativo: escluderlo non esclude documenti o finanziamenti. Se un file non è accessibile, l’invio viene bloccato. Lo stato della banca non viene modificato.
                                   </p>
                                 </div>
                                 <Button

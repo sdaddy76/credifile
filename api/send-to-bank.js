@@ -394,6 +394,24 @@ function buildGeneralComment(kpiRows, ragioneSociale, annoBilancio) {
   return text;
 }
 
+// PostgREST limita le risposte: leggere solo la prima pagina può produrre
+// un pacchetto apparentemente riuscito ma incompleto.
+export async function readAllPackageRows(url, headers) {
+  const rows = [];
+  const pageSize = 500;
+  for (let offset = 0; ; offset += pageSize) {
+    const pageUrl = new URL(url);
+    pageUrl.searchParams.set('limit', String(pageSize));
+    pageUrl.searchParams.set('offset', String(offset));
+    const response = await fetch(pageUrl.toString(), { headers });
+    if (!response.ok) throw new Error('Lettura pacchetto non disponibile');
+    const page = await response.json();
+    if (!Array.isArray(page)) throw new Error('Elenco pacchetto non valido');
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
+  }
+}
+
 export const config = { maxDuration: 60 };
 
 export default async function handler(req, res) {
@@ -450,9 +468,9 @@ export default async function handler(req, res) {
       ? include_report
       : !Boolean(force_without_relation));
     const forceWithoutRelation = !includeReport && !integrationMode && !copyOnlyMode;
-    // Banca e collaboratore condividono lo stesso pacchetto e le stesse
-    // verifiche. copy_only cambia destinatari e aggiornamenti di stato, non
-    // documenti o contenuto. L'esclusione esplicita vale solo per l'invio forzato.
+    // La scelta del report è indipendente dai documenti e dai finanziamenti.
+    // La copia collaboratore include tutte le checklist della pratica;
+    // l'invio banca conserva il filtro sui documenti specifici del destinatario.
     const requiresCommercialRelation = includeReport;
 
     const H = {
@@ -517,7 +535,7 @@ export default async function handler(req, res) {
             { headers: H },
           ).then(r => r.json())
         : Promise.resolve([]),
-      fetch(filesUrl, { headers: H }).then(r => r.json()).catch(() => []),
+      readAllPackageRows(filesUrl, H).catch(() => null),
       integrationMode
         ? fetch(
             `${SUPABASE_URL}/rest/v1/practice_client_questions?practice_id=eq.${encodeURIComponent(practice_id)}&integration_request_id=eq.${encodeURIComponent(integration_request_id)}&select=id,domanda,risposta,stato&order=created_at.asc`,
@@ -637,6 +655,12 @@ export default async function handler(req, res) {
     // 3b. Verifica in parallelo che tutti i file siano ancora presenti nello
     // Storage. Gli URL generati qui non vengono esposti nell'email: il link
     // Credifile stabile li rigenererà a ogni apertura o download.
+    if (!Array.isArray(filesRaw)) {
+      return res.status(502).json({
+        success: false,
+        error: 'Impossibile leggere tutti i documenti della pratica. Nessuna email inviata: riprova.',
+      });
+    }
     const files = integrationMode
       ? (Array.isArray(filesRaw) ? filesRaw : []).flatMap(document =>
           (document.uploaded_files ?? []).map(file => ({
@@ -649,6 +673,9 @@ export default async function handler(req, res) {
           })),
         )
       : (Array.isArray(filesRaw) ? filesRaw : []).filter(file => {
+          // Il collaboratore riceve l'intera pratica, comprese le checklist
+          // delle altre banche. L'invio alla banca mantiene il suo perimetro.
+          if (copyOnlyMode) return true;
           // I documenti standard sono condivisi; quelli legati a una checklist
           // specifica vengono invece inviati soltanto alla banca destinataria.
           const requirement = file.practice_documents?.bank_document_requirements;
@@ -665,6 +692,12 @@ export default async function handler(req, res) {
           requirement.client_response && typeof requirement.client_response === 'object'
         )
       : [];
+    if (files.some(file => !file.storage_path)) {
+      return res.status(502).json({
+        success: false,
+        error: 'Un documento della pratica non ha un percorso di archiviazione valido. Nessuna email inviata: verifica i documenti prima di riprovare.',
+      });
+    }
     const signResults = await Promise.all(
       files
         .filter(f => !!f.storage_path)
@@ -678,8 +711,11 @@ export default async function handler(req, res) {
             if (!signRes.ok) return null;
             const signData = await signRes.json();
             let url = signData?.signedUrl ?? null;
-            if (!url && signData?.signedURL) url = `${SUPABASE_URL}/storage/v1${signData.signedURL}`;
+            if (!url && signData?.signedURL) url = signData.signedURL;
             if (!url) return null;
+            if (!/^https:\/\//i.test(url)) {
+              url = `${SUPABASE_URL}/storage/v1${url.startsWith('/') ? url : `/${url}`}`;
+            }
             return {
               uploadedFileId: f.id,
               practiceDocumentId: f.practice_documents?.id ?? null,
@@ -690,6 +726,12 @@ export default async function handler(req, res) {
           } catch { return null; }
         }),
     );
+    if (signResults.some(result => !result)) {
+      return res.status(502).json({
+        success: false,
+        error: 'Impossibile preparare tutti i documenti della pratica. Nessuna email inviata: uno o più file non sono accessibili. Verifica i documenti e riprova.',
+      });
+    }
     let docLinks = signResults.filter(Boolean);
     let commercialReportAttachment = null;
     if (!integrationMode && commercialRelation?.pdf_url) {
@@ -870,11 +912,10 @@ export default async function handler(req, res) {
     // 6b. Situazione finanziamenti: obbligatoria in ogni invio documentale,
     // comprese copie e integrazioni. Un errore di lettura non equivale a
     // nessun finanziamento: impedisce l'invio di un pacchetto incompleto.
-    const financingResponse = await fetch(
+    const financing = await readAllPackageRows(
       `${SUPABASE_URL}/rest/v1/client_financing?practice_id=eq.${encodeURIComponent(practice_id)}&select=tipologia,banca_finanziaria,importo_iniziale,rata,durata_mesi,debito_residuo,tipo_garanzia,stato_rapporto,fonte,accordato,accordato_operativo,utilizzato,saldo_medio,data_riferimento&order=ordinamento.asc`,
-      { headers: H },
-    );
-    const financing = financingResponse.ok ? await financingResponse.json() : null;
+      H,
+    ).catch(() => null);
     if (!Array.isArray(financing)) {
       return res.status(502).json({
         success: false,
@@ -1610,7 +1651,7 @@ ${finSection}
           ? `Approfondimenti inviati a ${pb.banks?.nome ?? 'banca'}`
           : `Pratica inviata a ${pb.banks?.nome ?? 'banca'}`;
         const notificationText = copyOnlyMode
-          ? `${cliente}: il pacchetto documentale della banca e la situazione finanziamenti sono stati trasmessi al collaboratore.`
+          ? `${cliente}: tutti i documenti della pratica e la situazione finanziamenti sono stati trasmessi al collaboratore.`
           : integrationMode
           ? `${cliente}: nuovi documenti o risposte sono stati trasmessi alla banca.`
           : `${cliente}: documenti e relazione sono stati trasmessi alla banca.`;

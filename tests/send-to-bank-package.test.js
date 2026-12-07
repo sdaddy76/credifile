@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { resolveDocumentSender } from '../api/send-to-bank.js';
+import { readAllPackageRows, resolveDocumentSender } from '../api/send-to-bank.js';
 
 test('mittente documentale: daddino.com sostituisce il dominio precedente', () => {
   assert.equal(resolveDocumentSender({}), 'Credifile <docflow@daddino.com>');
@@ -73,6 +73,7 @@ test('pacchetto documentale e situazione finanziamenti, senza servizi reali', as
       }
       if (path === '/auth/v1/user') return json({ id: 'user-test' });
       if (path.startsWith('/storage/')) {
+        if (options.signError) return json({ message: 'file unavailable' }, false);
         return json({ signedURL: '/object/sign/practice-files/test.pdf?token=mock' });
       }
       if (init.method && init.method !== 'GET') {
@@ -109,6 +110,8 @@ test('pacchetto documentale e situazione finanziamenti, senza servizi reali', as
       }
       if (path.endsWith('/relazioni_commerciali')) return json(options.missingRelation ? [] : [relation]);
       if (path.endsWith('/uploaded_files')) {
+        if (options.filesError) return json({ message: 'database unavailable' }, false);
+        if (options.files) return json(options.files);
         return json([{
           id: 'file-test',
           nome_file: 'visura.pdf',
@@ -146,6 +149,60 @@ test('pacchetto documentale e situazione finanziamenti, senza servizi reali', as
   }
 
   try {
+    await t.test('legge tutte le pagine e non accetta errori sulle pagine successive', async () => {
+      const originalFetch = globalThis.fetch;
+      const offsets = [];
+      try {
+        globalThis.fetch = async input => {
+          const offset = Number(new URL(input).searchParams.get('offset'));
+          offsets.push(offset);
+          return { ok: true, json: async () => Array.from({ length: offset === 0 ? 500 : 2 }, (_, i) => ({ id: offset + i })) };
+        };
+        const rows = await readAllPackageRows('https://example.invalid/documents', {});
+        assert.equal(rows.length, 502);
+        assert.deepEqual(offsets, [0, 500]);
+        globalThis.fetch = async input => ({
+          ok: Number(new URL(input).searchParams.get('offset')) === 0,
+          json: async () => Array.from({ length: 500 }, (_, id) => ({ id })),
+        });
+        await assert.rejects(readAllPackageRows('https://example.invalid/documents', {}));
+      } finally { globalThis.fetch = originalFetch; }
+    });
+
+    await t.test('collaboratore: tutti i documenti, anche di altre banche, con e senza report', async () => {
+      const files = [
+        { id: 'shared', nome_file: 'visura.pdf', storage_path: 'practice-test/visura.pdf' },
+        { id: 'other-bank', nome_file: 'bilancio-altra-banca.pdf', storage_path: 'practice-test/bilancio.pdf', practice_documents: { id: 'other-doc', bank_document_requirements: { bank_id: 'other-bank' } } },
+      ];
+      for (const includeReport of [true, false]) {
+        const result = await send({ copy_only: true, copy_to: 'collaborator@example.invalid', include_report: includeReport }, { files });
+        assert.equal(result.res.statusCode, 200);
+        assert.equal(result.res.payload.docs_sent, files.length + Number(includeReport));
+        for (const email of result.emails) {
+          assert.match(email.html, /visura\.pdf/);
+          assert.match(email.html, /bilancio-altra-banca\.pdf/);
+          assert.match(email.html, /Situazione finanziamenti/);
+          assert.match(email.html, /39\.000/);
+        }
+      }
+      const bank = await send({ include_report: false }, { files });
+      assert.equal(bank.res.statusCode, 200);
+      assert.doesNotMatch(bank.emails[0].html, /bilancio-altra-banca\.pdf/);
+    });
+
+    await t.test('nessun invio parziale se elenco, percorso o firma dei documenti non sono disponibili', async () => {
+      for (const options of [
+        { filesError: true },
+        { signError: true },
+        { files: [{ id: 'missing', nome_file: 'perso.pdf', storage_path: null }] },
+      ]) {
+        const result = await send({ copy_only: true, copy_to: 'collaborator@example.invalid', include_report: false }, options);
+        assert.equal(result.res.statusCode, 502);
+        assert.match(result.res.payload.error, /Nessuna email inviata/);
+        assert.equal(result.emails.length, 0);
+      }
+    });
+
     await t.test('banca, collaboratore e archivio ricevono lo stesso contenuto', async () => {
       const bank = await send({});
       const copy = await send({ copy_only: true, copy_to: 'collaborator@example.invalid' });
