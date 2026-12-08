@@ -30,7 +30,11 @@ import {
   documentMimeType,
   validateDocumentFile,
 } from '@/lib/documentFormats';
-import { suggestFolderDocumentMatch } from '@/lib/practiceFolderMatching';
+import {
+  normalizeFolderDocumentLabel,
+  suggestFolderDocumentMatch,
+  suggestNewFolderDocumentName,
+} from '@/lib/practiceFolderMatching';
 import pdfWorkerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { parseCentraleRischi, categoriaToTipologia, type CRRiga } from '@/lib/parseCentraleRischi';
 import { formatRomeDate, formatRomeDateTime } from '@/lib/dateTime';
@@ -112,7 +116,13 @@ type FolderUploadItem = {
   file: File;
   relativePath: string;
   practiceDocumentId: string | null;
+  newDocumentName?: string;
 };
+const NEW_FOLDER_DOCUMENT_VALUE = '__new_folder_document__';
+
+function isFolderUploadItemAssigned(item: FolderUploadItem): boolean {
+  return Boolean(item.practiceDocumentId || item.newDocumentName?.trim());
+}
 type PracticeBankStatus =
   | 'assegnata'
   | 'inviata'
@@ -1716,11 +1726,6 @@ export default function PraticaDetailPage() {
   const handleFolderSelection = (files: FileList | null) => {
     if (!files?.length) return;
     const uploadDocuments = documents.filter(document => (document.input_type ?? 'upload') === 'upload');
-    if (!uploadDocuments.length) {
-      toast.error('Questa pratica non ha richieste configurate per il caricamento di file.');
-      return;
-    }
-
     const candidates = uploadDocuments.map(({ id: docId, nome }) => ({ id: docId, nome }));
     const selectedItems: FolderUploadItem[] = [];
     const skipped: Array<{ name: string; reason: string }> = [];
@@ -1731,11 +1736,13 @@ export default function PraticaDetailPage() {
         skipped.push({ name: file.webkitRelativePath || file.name, reason: validationError });
         return;
       }
+      const matchedDocumentId = suggestFolderDocumentMatch(file.name, candidates);
       selectedItems.push({
         key: `${file.webkitRelativePath || file.name}-${file.size}-${index}`,
         file,
         relativePath: file.webkitRelativePath || file.name,
-        practiceDocumentId: suggestFolderDocumentMatch(file.name, candidates),
+        practiceDocumentId: matchedDocumentId,
+        newDocumentName: matchedDocumentId ? undefined : suggestNewFolderDocumentName(file.name),
       });
     });
 
@@ -1753,9 +1760,16 @@ export default function PraticaDetailPage() {
 
   const handleFolderUpload = async () => {
     if (!id) return;
-    const assignedItems = folderUploadItems.filter(item => item.practiceDocumentId);
+    const incompleteNewNames = folderUploadItems.filter(item => (
+      item.newDocumentName !== undefined && !item.newDocumentName.trim()
+    ));
+    if (incompleteNewNames.length > 0) {
+      toast.error('Inserisci il nome della nuova richiesta o scegli una voce esistente.');
+      return;
+    }
+    const assignedItems = folderUploadItems.filter(isFolderUploadItemAssigned);
     if (!assignedItems.length) {
-      toast.error('Associa almeno un file a una richiesta prima di caricarlo.');
+      toast.error('Associa almeno un file a una richiesta o crea una nuova tipologia prima di caricarlo.');
       return;
     }
 
@@ -1764,13 +1778,54 @@ export default function PraticaDetailPage() {
     setFolderUploadErrors({});
     const successfulKeys = new Set<string>();
     const successfulDocumentIds = new Set<string>();
+    const documentIdsByName = new Map<string, string>();
+    documents
+      .filter(document => (document.input_type ?? 'upload') === 'upload')
+      .forEach(document => {
+        const normalizedName = normalizeFolderDocumentLabel(document.nome);
+        if (normalizedName && !documentIdsByName.has(normalizedName)) {
+          documentIdsByName.set(normalizedName, document.id);
+        }
+      });
     const failed: Record<string, string> = {};
 
     try {
       for (const [index, item] of assignedItems.entries()) {
-        const documentId = item.practiceDocumentId!;
         setFolderUploadProgress({ done: index, total: assignedItems.length });
         try {
+          let documentId = item.practiceDocumentId;
+          if (!documentId && item.newDocumentName) {
+            const newName = item.newDocumentName.trim();
+            const normalizedName = normalizeFolderDocumentLabel(newName);
+            if (!normalizedName) throw new Error('Il nome della nuova richiesta non è valido.');
+
+            documentId = documentIdsByName.get(normalizedName) ?? null;
+            if (!documentId) {
+              const { data: newDocument, error: createError } = await supabase
+                .from('practice_documents')
+                .insert({
+                  practice_id: id,
+                  nome: newName,
+                  tipo: 'standard',
+                  input_type: 'upload',
+                  obbligatorio: true,
+                  status: 'richiesto',
+                })
+                .select('id')
+                .single();
+              if (createError || !newDocument) {
+                throw new Error(createError?.message ?? 'Non è stato possibile creare la nuova richiesta.');
+              }
+              documentId = newDocument.id;
+              documentIdsByName.set(normalizedName, documentId);
+            }
+
+            setFolderUploadItems(items => items.map(current => current.key === item.key
+              ? { ...current, practiceDocumentId: documentId, newDocumentName: undefined }
+              : current));
+          }
+          if (!documentId) throw new Error('Scegli una richiesta o inserisci il nome di una nuova.');
+
           const result = await uploadPracticeFile({
             practiceId: id,
             practiceDocumentId: documentId,
@@ -5624,16 +5679,16 @@ export default function PraticaDetailPage() {
           </DialogHeader>
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">
-              Ho proposto un’associazione in base ai nomi dei file. Controllala e correggila prima del caricamento.
-              I file senza abbinamento non verranno caricati finché non scegli una richiesta.
+              Ho abbinato ogni file alla richiesta esistente più simile. Quando non ne trovo una, propongo una nuova
+              richiesta usando il nome del file: puoi modificarlo o scegliere una tipologia già presente prima di caricare.
             </p>
             <div className="flex flex-wrap gap-3 text-xs">
               <Badge variant="outline">{folderUploadItems.length} file da rivedere</Badge>
               <Badge variant="outline" className="border-green-200 text-green-700">
-                {folderUploadItems.filter(item => item.practiceDocumentId).length} associati
+                {folderUploadItems.filter(isFolderUploadItemAssigned).length} associati o da creare
               </Badge>
               <Badge variant="outline" className="border-amber-200 text-amber-700">
-                {folderUploadItems.filter(item => !item.practiceDocumentId).length} da associare o ignorare
+                {folderUploadItems.filter(item => !isFolderUploadItemAssigned(item)).length} da associare o ignorare
               </Badge>
             </div>
 
@@ -5644,7 +5699,7 @@ export default function PraticaDetailPage() {
                   <span>Tipologia richiesta</span>
                 </div>
                 <div className="divide-y">
-                  {folderUploadItems.map(item => (
+                  {folderUploadItems.map((item, index) => (
                     <div key={item.key} className="grid gap-2 px-3 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(16rem,1fr)] sm:items-center sm:gap-3">
                       <div className="min-w-0">
                         <p className="truncate text-sm font-medium" title={item.relativePath}>{item.file.name}</p>
@@ -5658,10 +5713,22 @@ export default function PraticaDetailPage() {
                         )}
                       </div>
                       <Select
-                        value={item.practiceDocumentId ?? 'skip'}
+                        value={item.newDocumentName !== undefined
+                          ? NEW_FOLDER_DOCUMENT_VALUE
+                          : item.practiceDocumentId ?? 'skip'}
                         onValueChange={value => {
                           setFolderUploadItems(items => items.map(current => current.key === item.key
-                            ? { ...current, practiceDocumentId: value === 'skip' ? null : value }
+                            ? value === NEW_FOLDER_DOCUMENT_VALUE
+                              ? {
+                                  ...current,
+                                  practiceDocumentId: null,
+                                  newDocumentName: current.newDocumentName ?? suggestNewFolderDocumentName(current.file.name),
+                                }
+                              : {
+                                  ...current,
+                                  practiceDocumentId: value === 'skip' ? null : value,
+                                  newDocumentName: undefined,
+                                }
                             : current));
                           setFolderUploadErrors(errors => {
                             const next = { ...errors };
@@ -5676,6 +5743,7 @@ export default function PraticaDetailPage() {
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value="skip">Non caricare questo file</SelectItem>
+                          <SelectItem value={NEW_FOLDER_DOCUMENT_VALUE}>＋ Crea una nuova richiesta</SelectItem>
                           {documents
                             .filter(document => (document.input_type ?? 'upload') === 'upload')
                             .map(document => (
@@ -5683,9 +5751,30 @@ export default function PraticaDetailPage() {
                                 {document.tipo === 'standard' ? 'Standard' : document.tipo === 'banca' ? 'Banca' : 'Integrazione'}
                                 {' · '}{document.nome}
                               </SelectItem>
-                            ))}
+                          ))}
                         </SelectContent>
                       </Select>
+                      {item.newDocumentName !== undefined && (
+                        <div className="space-y-1 sm:col-start-2">
+                          <Label htmlFor={`folder-new-name-${index}`} className="text-xs">
+                            Nome della nuova richiesta
+                          </Label>
+                          <Input
+                            id={`folder-new-name-${index}`}
+                            value={item.newDocumentName}
+                            onChange={event => setFolderUploadItems(items => items.map(current => (
+                              current.key === item.key
+                                ? { ...current, newDocumentName: event.target.value }
+                                : current
+                            )))}
+                            placeholder="Es. Visura camerale aggiornata"
+                            disabled={folderUploading}
+                          />
+                          <p className="text-xs text-muted-foreground">
+                            La nuova richiesta verrà creata nella categoria Standard al momento del caricamento.
+                          </p>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -5717,12 +5806,14 @@ export default function PraticaDetailPage() {
             </Button>
             <Button
               onClick={handleFolderUpload}
-              disabled={folderUploading || !folderUploadItems.some(item => item.practiceDocumentId)}
+              disabled={folderUploading
+                || !folderUploadItems.some(isFolderUploadItemAssigned)
+                || folderUploadItems.some(item => item.newDocumentName !== undefined && !item.newDocumentName.trim())}
               className="gap-1.5"
             >
               {folderUploading
                 ? <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Caricamento {Math.min(folderUploadProgress.done + 1, folderUploadProgress.total)} di {folderUploadProgress.total}…</>
-                : <><Upload className="h-3.5 w-3.5" /> Carica {folderUploadItems.filter(item => item.practiceDocumentId).length} file</>}
+                : <><Upload className="h-3.5 w-3.5" /> Carica {folderUploadItems.filter(isFolderUploadItemAssigned).length} file</>}
             </Button>
           </DialogFooter>
         </DialogContent>

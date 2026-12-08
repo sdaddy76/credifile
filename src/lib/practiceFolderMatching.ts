@@ -11,6 +11,16 @@ const IGNORED_TOKENS = new Set([
   'aggiornato', 'aggiornata', 'ultimo', 'ultima', 'ultimi', 'ultime',
 ]);
 
+const TOKEN_ALIASES: Record<string, string> = {
+  bilanci: 'bilancio',
+  camerali: 'camerale',
+  dichiarazioni: 'dichiarazione',
+  estratti: 'estratto',
+  finanziamenti: 'finanziamento',
+  fiscali: 'fiscale',
+  visure: 'visura',
+};
+
 function normalize(value: string): string {
   return value
     .normalize('NFD')
@@ -27,14 +37,15 @@ function tokens(value: string): string[] {
   return [...new Set(
     normalize(value)
       .split(' ')
-      .filter(token => token.length > 1 && !IGNORED_TOKENS.has(token)),
+      .filter(token => token.length > 1 && !IGNORED_TOKENS.has(token))
+      .map(token => TOKEN_ALIASES[token] ?? token),
   )];
 }
 
 /**
- * Suggerisce un abbinamento solo quando il nome del file identifica con
- * sufficiente chiarezza una richiesta. In caso di dubbio restituisce null,
- * lasciando la scelta all'utente nella schermata di revisione.
+ * Suggerisce la richiesta più simile anche se la corrispondenza è parziale:
+ * la schermata d'importazione la mostra come proposta modificabile prima
+ * dell'upload, così i nomi diversi da quelli della checklist non restano vuoti.
  */
 export function suggestFolderDocumentMatch(
   fileName: string,
@@ -71,12 +82,24 @@ export function suggestFolderDocumentMatch(
   }).sort((left, right) => right.score - left.score || Number(right.exact) - Number(left.exact));
 
   const best = scored[0];
-  const next = scored[1];
   if (!best || best.score === 0) return null;
-  const margin = best.score - (next?.score ?? 0);
+  return best.id;
+}
 
-  if (best.exact && margin >= 0.15) return best.id;
-  if (best.shared >= 2 && best.score >= 0.6 && margin >= 0.2) return best.id;
-  if (best.score >= 0.8 && margin >= 0.5) return best.id;
-  return null;
+export function suggestNewFolderDocumentName(fileName: string): string {
+  return fileName
+    .replace(/\.[a-z0-9]+$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function normalizeFolderDocumentLabel(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase('it-IT')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
 }
