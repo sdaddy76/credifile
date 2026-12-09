@@ -101,6 +101,36 @@ describe('partecipogramma: identità e quote', () => {
 });
 
 describe('partecipogramma: collegamenti e versioni', () => {
+  it('usa il nome salvato della stessa persona invece della rilettura errata del PDF', () => {
+    const administrator = { nome: 'Rossi Mario', codice_fiscale: 'RSSMRA80A01H501Z', carica: 'Amministratore Unico' };
+    const graph = buildOwnershipGraph({ ...client, amministratori: [administrator] }, [
+      doc('ALFA SRL', client.piva, [], {
+        amministratori: [{ ...administrator, nome: 'NOCERA INFERIORE' }],
+      }),
+    ]);
+    expect(graph.nodes.find(node => node.isClient)?.details?.amministratori).toEqual([administrator]);
+    expect(graph.activeDocuments[0].amministratori?.[0].nome).toBe('NOCERA INFERIORE');
+  });
+
+  it('recupera gli amministratori in anagrafica quando la rilettura non li trova', () => {
+    const administrator = { nome: 'ROSSI MARIO', codice_fiscale: 'RSSMRA80A01H501Z', carica: 'Amministratore Unico' };
+    const graph = buildOwnershipGraph({ ...client, amministratori: [administrator] }, [
+      doc('ALFA SRL', client.piva, []),
+    ]);
+    expect(graph.nodes.find(node => node.isClient)?.details?.amministratori).toEqual([administrator]);
+  });
+
+  it('non sostituisce una nuova nomina o l’amministratore di un’altra società', () => {
+    const saved = { nome: 'ROSSI MARIO', codice_fiscale: 'RSSMRA80A01H501Z', carica: 'Amministratore Unico' };
+    const replacement = { nome: 'VERDI PAOLO', codice_fiscale: 'VRDPLA75C03H501X', carica: 'Amministratore Unico' };
+    const graph = buildOwnershipGraph({ ...client, amministratori: [saved] }, [
+      doc('ALFA SRL', client.piva, [], { amministratori: [replacement] }),
+      doc('BETA SRL', '09876543210', [], { amministratori: [{ ...saved, nome: 'Mario Rossi' }] }),
+    ]);
+    expect(graph.nodes.find(node => node.isClient)?.details?.amministratori).toEqual([replacement]);
+    expect(graph.nodes.find(node => node.identifier === '09876543210')?.details?.amministratori[0].nome).toBe('Mario Rossi');
+  });
+
   it('collega società con nomi diversi ma stesso CF e mostra i soci nella torta', () => {
     const graph = buildOwnershipGraph(client, [
       doc('ALFA SRL', client.piva, [['BETA HOLDING', '09876543210', '60%']]),

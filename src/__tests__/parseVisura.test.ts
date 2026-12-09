@@ -1,4 +1,67 @@
-import { parseSoci, parseVisuraCompleta } from '@/lib/parseVisura';
+import { parseAmministratori, parseSoci, parseVisuraCompleta } from '@/lib/parseVisura';
+
+describe('parseAmministratori: nominativo e dati anagrafici separati', () => {
+  it.each(['Rossi Mario', 'ROSSI MARIO'])('non scambia Nocera Inferiore con %s', nome => {
+    const administrators = parseAmministratori(`
+      Organo amministrativo
+      Amministratore Unico ${nome}
+      Nato a NOCERA INFERIORE
+      Codice fiscale RSSMRA80A01H501Z
+    `);
+    expect(administrators).toEqual([
+      { nome, codice_fiscale: 'RSSMRA80A01H501Z', carica: 'Amministratore Unico' },
+    ]);
+  });
+
+  it('non presenta una località come persona quando manca il nome', () => {
+    expect(parseAmministratori('Organo amministrativo Amministratore Unico Nato a NOCERA INFERIORE Codice fiscale RSSMRA80A01H501Z'))
+      .toEqual([expect.objectContaining({ nome: 'N/D' })]);
+  });
+
+  it('rifiuta un nome non compatibile con il codice fiscale', () => {
+    expect(parseAmministratori('Organo amministrativo Amministratore Unico NOCERA INFERIORE Codice fiscale RSSMRA80A01H501Z'))
+      .toEqual([expect.objectContaining({ nome: 'N/D' })]);
+  });
+
+  it('separa anche domicilio e residenza dal nome', () => {
+    expect(parseAmministratori('Organo amministrativo Amministratore Unico ROSSI MARIO domicilio NOCERA INFERIORE Codice fiscale RSSMRA80A01H501Z'))
+      .toEqual([expect.objectContaining({ nome: 'ROSSI MARIO' })]);
+  });
+
+  it('conserva i nomi composti e l’ordine nome/cognome', () => {
+    expect(parseAmministratori('Organo amministrativo Amministratore Unico DE LUCA ANNA MARIA Codice fiscale DLCNMR79D41F205Q'))
+      .toEqual([expect.objectContaining({ nome: 'DE LUCA ANNA MARIA' })]);
+    expect(parseAmministratori('Organo amministrativo Amministratore Unico Mario Rossi Codice fiscale RSSMRA80A01H501Z'))
+      .toEqual([expect.objectContaining({ nome: 'Mario Rossi' })]);
+  });
+
+  it('legge il nome prima della carica anche senza codice fiscale', () => {
+    expect(parseAmministratori('Organo amministrativo ROSSI MARIO Amministratore Unico'))
+      .toEqual([expect.objectContaining({ nome: 'ROSSI MARIO' })]);
+  });
+
+  it('non inventa un amministratore senza CF usando il domicilio', () => {
+    expect(parseAmministratori('Organo amministrativo Amministratore Unico domicilio NOCERA INFERIORE')).toEqual([]);
+  });
+
+  it('mantiene separate due persone con cariche e codici fiscali diversi', () => {
+    const administrators = parseAmministratori(`
+      Organo amministrativo
+      Amministratore Unico Rossi Mario Nato a NOCERA INFERIORE Codice fiscale RSSMRA80A01H501Z
+      Consigliere VERDI PAOLO Nato a ROMA Codice fiscale VRDPLA75C03H501X
+    `);
+    expect(administrators.map(person => person.nome)).toEqual(['Rossi Mario', 'VERDI PAOLO']);
+    expect(administrators.map(person => person.carica)).toEqual(['Amministratore Unico', 'Consigliere']);
+  });
+
+  it('recupera il nome da un’occorrenza successiva dello stesso CF senza duplicare la persona', () => {
+    expect(parseAmministratori(`
+      Organo amministrativo
+      Amministratore Unico Nato a NOCERA INFERIORE Codice fiscale RSSMRA80A01H501Z
+      Amministratore Unico ROSSI MARIO Codice fiscale RSSMRA80A01H501Z
+    `)).toEqual([{ nome: 'ROSSI MARIO', codice_fiscale: 'RSSMRA80A01H501Z', carica: 'Amministratore Unico' }]);
+  });
+});
 
 describe('parseSoci', () => {
   it('estrae più soci da una tabella con nome, quota, percentuale e codice fiscale', () => {

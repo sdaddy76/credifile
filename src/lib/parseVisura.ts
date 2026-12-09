@@ -325,7 +325,9 @@ const LEGAL_WORDS_AMM = new Set([
   'CAPITALE','QUOTA','VALORE','IMPORTO','EURO','LIRE','CIASCUN','SEGUENTE',
   'SEGUENTI','PRESENTE','PRESENTI','PREDETTO','PREDETTI','SUDDETTO','SUDDETTI',
   'MEDESIMO','ALTRETTANTO','ALTRESI','POTERI','POTERE','FACOLTA','FIRMA',
-  'FIRMARE','RAPPRESENTARE',
+  'FIRMARE','RAPPRESENTARE','AMMINISTRATORE','AMMINISTRATORI','AMMINISTRAZIONE','AMMINISTRATIVO',
+  'UNICO','ORGANO','CONSIGLIO','PRESIDENTE','CARICA','CODICE','FISCALE','NATO',
+  'NATA','DOMICILIO','RESIDENZA','INDIRIZZO',
 ]);
 
 function isPersonName(s: string): boolean {
@@ -342,6 +344,43 @@ function isPersonName(s: string): boolean {
 
 const CARICA_PATTERN = String.raw`(Amministratore\s+(?:Unico|[Dd]elegato)|AMM(?:\.RE?|INISTRATORE)?\s*(?:UNICO|[Uu]nico|DELEGATO|[Dd]elegato)|Presidente(?:\s+(?:del\s+)?C(?:onsiglio|\.?D\.?A\.?))?|Consigliere(?:\s+[Dd]elegato)?|Liquidatore(?:\s+[Uu]nico)?|Direttore\s+[Gg]enerale)`;
 
+// Non cercare nomi dentro luogo di nascita, domicilio o residenza. Questi
+// campi possono precedere il CF ed essere in maiuscolo come il nominativo.
+const ADMIN_PERSON_DETAILS = /\b(?:nat[oa]\b|luogo\s+di\s+nascita|data\s+di\s+nascita|domicili[oa]|residen(?:te|za)|indirizzo)\b/i;
+
+function administratorNameMatchesTaxId(name: string, taxId: string): boolean {
+  const words = name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().split(/\s+/);
+  const code = (value: string, firstName: boolean) => {
+    const letters = value.replace(/[^A-Z]/g, '');
+    const consonants = letters.replace(/[AEIOU]/g, '');
+    if (firstName && consonants.length >= 4) return consonants[0] + consonants[2] + consonants[3];
+    return (consonants + letters.replace(/[^AEIOU]/g, '') + 'XXX').slice(0, 3);
+  };
+  // Le visure possono riportare sia cognome/nome sia nome/cognome e nomi
+  // composti: confrontare tutte le separazioni, non una lista di comuni.
+  for (let split = 1; split < words.length; split++) {
+    const left = words.slice(0, split).join('');
+    const right = words.slice(split).join('');
+    if (code(left, false) + code(right, true) === taxId.slice(0, 6)
+      || code(right, false) + code(left, true) === taxId.slice(0, 6)) return true;
+  }
+  return false;
+}
+
+function administratorNameFromText(text: string, taxId?: string): string {
+  const personalPart = text.split(ADMIN_PERSON_DETAILS)[0]
+    .replace(/\b(?:CODICE\s+FISCALE|C\.?\s*F\.?|COGNOME\s+E\s+NOME|NOMINATIVO)\b/gi, ' ')
+    .replace(new RegExp(CARICA_PATTERN, 'gi'), '|')
+    .split('|').pop()!
+    .replace(/[\s:;,]+$/, '').trim();
+  const words = personalPart.split(/\s+/);
+  for (let count = Math.min(4, words.length); count >= 2; count--) {
+    const candidate = words.slice(-count).join(' ');
+    if (isPersonName(candidate) && (!taxId || administratorNameMatchesTaxId(candidate, taxId))) return candidate;
+  }
+  return '';
+}
+
 // The optional second argument remains accepted for legacy PDF callers.
 export function parseAmministratori(raw: string, sociCFs?: Set<string>): AmministratoreResult[];
 export function parseAmministratori(raw: string): AmministratoreResult[] {
@@ -356,56 +395,34 @@ export function parseAmministratori(raw: string): AmministratoreResult[] {
 
   const cfReCopy = new RegExp(CF_PF_RE.source, 'g');
   let cfm: RegExpExecArray | null;
+  let previousTaxIdEnd = 0;
   while ((cfm = cfReCopy.exec(s5)) !== null) {
     const cf = cfm[1];
-    if (seenCFs.has(cf)) continue;
+    const nameStart = Math.max(previousTaxIdEnd, cfm.index - 250);
+    previousTaxIdEnd = cfm.index + cf.length;
+    const existingIndex = results.findIndex(person => person.codice_fiscale === cf);
+    if (existingIndex >= 0 && results[existingIndex].nome !== 'N/D') continue;
+    const beforeCF = s5.substring(nameStart, cfm.index);
     const winStart = Math.max(0, cfm.index - 350);
     const winEnd = Math.min(s5.length, cfm.index + cf.length + 350);
     const window = s5.substring(winStart, winEnd);
-    const caricaMatch = window.match(new RegExp(CARICA_PATTERN, 'i'));
+    const caricaMatch = Array.from(beforeCF.matchAll(new RegExp(CARICA_PATTERN, 'gi'))).pop()
+      ?? window.match(new RegExp(CARICA_PATTERN, 'i'));
     if (!caricaMatch) continue;
 
     seenCFs.add(cf);
     const carica = caricaMatch[1].trim();
-    const beforeCF = s5.substring(Math.max(0, cfm.index - 250), cfm.index);
-    const nameRe = /\b([A-ZÀÈÉÌÒÙ][A-ZÀÈÉÌÒÙ'-]{1,24}(?:\s+[A-ZÀÈÉÌÒÙ][A-ZÀÈÉÌÒÙ'-]{1,24}){1,3})\b/g;
-    const nameMatches = Array.from(beforeCF.matchAll(nameRe));
-    let nome = '';
-    for (let k = nameMatches.length - 1; k >= 0; k--) {
-      const cand = nameMatches[k][1].trim();
-      if (isPersonName(cand) && (!nome || cand.split(/\s+/).length > nome.split(/\s+/).length)) nome = cand;
-    }
-    if (/amministratore\s+unico/i.test(window)) {
-      const beforeLabel = beforeCF.replace(/\b(?:CODICE\s+FISCALE|CF)\b/gi, ' ').trim();
-      const tokens = beforeLabel.split(/\s+/).filter(Boolean);
-      for (let count = Math.min(3, tokens.length); count >= 2; count--) {
-        const candidate = tokens.slice(-count).join(' ');
-        if (/\b(?:AMMINISTRATORE|AMMINISTRAZIONE|UNICO|ORGANO|CONSIGLIO|PRESIDENTE|CARICA)\b/i.test(candidate)) continue;
-        if (isPersonName(candidate)) {
-          if (!nome || candidate.split(/\s+/).length > nome.split(/\s+/).length) nome = candidate;
-          break;
-        }
-      }
-    }
-
-    if (!isPersonName(nome)) {
+    let nome = administratorNameFromText(beforeCF, cf);
+    if (!nome) {
       const afterCF = s5.substring(cfm.index + cf.length, cfm.index + cf.length + 250);
-      nome = afterCF.match(/^\s*[,-]?\s*([A-ZÀÈÉÌÒÙ][A-ZÀÈÉÌÒÙ\s'-]{4,50}?)(?=\s+(?:nato|nata|\d{2}[/-]|\bdi\b|Rap|Carica|Cod))/i)?.[1]?.trim() ?? '';
-    }
-
-    nome = nome.replace(/\b(?:CODICE|FISCALE|NATO|NATA|DEL|DELLA|CARICA|RAPPRESENTANTE|UNICO|DELEGATO|CF)\b/gi, '').replace(/\s{2,}/g, ' ').trim();
-    if (/amministratore\s+unico/i.test(carica)) {
-      const trailingAdminName = beforeCF
-        .replace(/\b(?:CODICE\s+FISCALE|CF)\b/gi, ' ')
-        .match(/([A-ZÀÈÉÌÒÙ][A-ZÀÈÉÌÒÙ'-]{1,24}\s+[A-ZÀÈÉÌÒÙ][A-ZÀÈÉÌÒÙ'-]{1,24}\s+[A-ZÀÈÉÌÒÙ][A-ZÀÈÉÌÒÙ'-]{1,24})\s*$/i)?.[1]
-        ?.trim();
-      if (trailingAdminName && !/\b(?:AMMINISTRATORE|AMMINISTRAZIONE|ORGANO|CONSIGLIO|UNICO)\b/i.test(trailingAdminName) && isPersonName(trailingAdminName)) {
-        nome = trailingAdminName;
-      }
+      const leadingName = afterCF.match(/^\s*[,-]?\s*([A-ZÀÈÉÌÒÙ][A-ZÀÈÉÌÒÙ\s'-]{4,70}?)(?=\s+(?:nato|nata|\d{2}[/-]|\bdi\b|Rap|Carica|Cod))/i)?.[1] ?? '';
+      nome = administratorNameFromText(leadingName, cf);
     }
     if (seenNames.has(nome || cf)) continue;
     seenNames.add(nome || cf);
-    results.push({ nome: nome || 'N/D', codice_fiscale: cf, carica });
+    const person = { nome: nome || 'N/D', codice_fiscale: cf, carica };
+    if (existingIndex >= 0) results[existingIndex] = person;
+    else results.push(person);
   }
 
   if (results.length === 0) {
@@ -420,9 +437,9 @@ export function parseAmministratori(raw: string): AmministratoreResult[] {
       if (cf && seenCFs.has(cf)) continue;
       if (cf) seenCFs.add(cf);
 
-      let rawNome = after.slice(0, 300).match(/([A-ZÀÈÉÌÒÙ][A-ZÀÈÉÌÒÙ\s'-]{1,50}?)(?=\s+(?:[A-Z]{6}\d{2}|Nato\s+[aA]|Codice|domicilio|\d{1,2}[/-]\d{1,2}))/)?.[1]?.trim() ?? '';
+      let rawNome = administratorNameFromText(after.split(/\b(?:Codice\s+fiscale|[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z])\b/i)[0], cf);
       if (!isPersonName(rawNome)) {
-        rawNome = before.match(/([A-ZÀÈÉÌÒÙ][A-ZÀÈÉÌÒÙ']{1,20}\s+[A-ZÀÈÉÌÒÙ][A-ZÀÈÉÌÒÙ']{1,20}(?:\s+[A-ZÀÈÉÌÒÙ][A-ZÀÈÉÌÒÙ']{1,20})?)\s*$/)?.[1]?.trim() ?? '';
+        rawNome = administratorNameFromText(before, cf);
       }
       if (!isPersonName(rawNome)) continue;
       const nome = rawNome.replace(/\b(?:CODICE|FISCALE|NATO|NATA|DEL|DELLA|CARICA|RAPPRESENTANTE|UNICO|DELEGATO)\b/gi, '').replace(/\s{2,}/g, ' ').trim();
@@ -524,7 +541,7 @@ export function parseVisuraCompleta(text: string): VisuraResult {
   // possono essere deduplicate come se fossero lo stesso socio.
   const soci = parseSoci(clean);
   const sociCFs = new Set(soci.map(s => s.codice_fiscale).filter(Boolean));
-  const amministratori = parseAmministratori(flat, sociCFs);
+  const amministratori = parseAmministratori(clean, sociCFs);
 
   const warnings: string[] = [];
   if (!data_costituzione) warnings.push('Data costituzione assente');

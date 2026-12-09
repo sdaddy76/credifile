@@ -200,6 +200,17 @@ export function buildOwnershipGraph(
   });
   activeDocuments.forEach(doc => {
     const key = find(identifiers(doc.identifiers)[0]);
+    const documentAdministrators = doc.amministratori ?? [];
+    // La rilettura del PDF non deve sovrascrivere il nome già verificato
+    // nell'anagrafica della stessa persona. Non usare nomi di amministratori
+    // con CF diversi: la visura scelta può documentare una nuova nomina.
+    const amministratori = key !== clientKey ? documentAdministrators
+      : (documentAdministrators.length ? documentAdministrators : client.amministratori ?? []).map(administrator => {
+        const taxId = normalizeTaxId(administrator.codice_fiscale);
+        const saved = taxId && client.amministratori?.find(item =>
+          normalizeTaxId(item.codice_fiscale) === taxId && item.nome?.trim() && !/^(?:N\/D|non rilevato)$/i.test(item.nome.trim()));
+        return saved ? { ...administrator, nome: saved.nome } : administrator;
+      });
     nodes.set(key, {
       id: key, name: key === clientKey ? client.ragione_sociale : doc.companyName,
       identifier: identifiers(doc.identifiers)[0], kind: 'company',
@@ -211,7 +222,7 @@ export function buildOwnershipGraph(
           const taxId = normalizeTaxId(socio.codice_fiscale);
           return !taxId || find(taxId) !== key;
         }),
-        amministratori: doc.amministratori ?? [],
+        amministratori,
       },
     });
   });
