@@ -39,6 +39,10 @@
   ],
   "rewrites": [
     {
+      "source": "/api/update-user-email",
+      "destination": "/api/create-admin-user?action=update-email"
+    },
+    {
       "source": "/api/client-visura",
       "destination": "/api/track-bank-document"
     },

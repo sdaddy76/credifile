@@ -31,9 +31,72 @@ async function readJson(response) {
   return response.json().catch(() => ({}));
 }
 
+async function handleUpdateUserEmail(req, res) {
+  try {
+    const { user_id, email } = req.body ?? {};
+    if (!user_id) return res.status(200).json({ success: false, error: 'user_id obbligatorio' });
+    if (!email) return res.status(200).json({ success: false, error: 'email obbligatoria' });
+
+    const emailTrimmed = String(email).trim().toLowerCase();
+    if (!emailTrimmed) return res.status(200).json({ success: false, error: 'email obbligatoria' });
+
+    const supabaseUrl = process.env.SUPABASE_URL;
+    if (!supabaseUrl || !SUPABASE_SERVICE_ROLE_KEY) {
+      return res.status(200).json({ success: false, error: 'Configurazione server mancante' });
+    }
+
+    const authRes = await fetch(`${supabaseUrl}/auth/v1/admin/users/${encodeURIComponent(user_id)}`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ email: emailTrimmed }),
+    });
+
+    if (!authRes.ok) {
+      const error = await readJson(authRes);
+      return res.status(200).json({
+        success: false,
+        error: error?.message ?? `Errore API auth (${authRes.status})`,
+      });
+    }
+
+    const profileRes = await fetch(
+      `${supabaseUrl}/rest/v1/admin_profiles?id=eq.${encodeURIComponent(user_id)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+          apikey: SUPABASE_SERVICE_ROLE_KEY,
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        },
+        body: JSON.stringify({ email: emailTrimmed }),
+      },
+    );
+
+    if (!profileRes.ok) {
+      const error = await readJson(profileRes);
+      return res.status(200).json({
+        success: false,
+        error: error?.message ?? `Errore aggiornamento profilo (${profileRes.status})`,
+      });
+    }
+
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    return res.status(200).json({ success: false, error: String(error) });
+  }
+}
+
 export default async function handler(req, res) {
   Object.entries(corsHeaders).forEach(([key, value]) => res.setHeader(key, value));
   if (req.method === 'OPTIONS') return res.status(204).end();
+  const action = req.query?.action
+    || new URL(req.url || '/', 'http://localhost').searchParams.get('action');
+  if (action === 'update-email') return handleUpdateUserEmail(req, res);
   if (req.method !== 'POST') return reply(res, { success: false, error: 'Metodo non consentito' });
 
   try {
