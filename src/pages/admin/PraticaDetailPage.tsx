@@ -38,6 +38,7 @@ import {
 import pdfWorkerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { parseCentraleRischi, categoriaToTipologia, type CRRiga } from '@/lib/parseCentraleRischi';
 import { formatRomeDate, formatRomeDateTime } from '@/lib/dateTime';
+import { PracticeInstallmentsPanel } from '@/components/PracticeInstallmentsPanel';
 
 // Ogni sezione viene scaricata solo quando il suo pannello è aperto.
 const AnalisiFinanziariaTab = lazy(() => import('@/components/AnalisiFinanziariaTab'));
@@ -270,10 +271,18 @@ function isFinancingRequestDocument(document: Pick<PracticeDocument, 'nome'>): b
     );
 }
 
+function isInstallmentRequestDocument(document: Pick<PracticeDocument, 'nome'>): boolean {
+  const normalizedName = document.nome
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase('it-IT');
+  return normalizedName.includes('rateizzazion');
+}
+
 export default function PraticaDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { isAgente, canEdit, canApprove, user, isSegnalatore, isSuperAdmin, isSegreteria } = useAuth();
+  const { isAgente, canEdit, canApprove, user, isSegnalatore, isSuperAdmin, isSegreteria, isConsulente } = useAuth();
   const adminFileRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const folderFileRef = useRef<HTMLInputElement>(null);
   const [uploadingAdminDoc, setUploadingAdminDoc] = useState<string | null>(null);
@@ -385,6 +394,7 @@ export default function PraticaDetailPage() {
   const [saving, setSaving] = useState(false);
   const [sendingEmail, setSendingEmail] = useState(false);
   const [addingFinancingRequest, setAddingFinancingRequest] = useState(false);
+  const [addingInstallmentRequest, setAddingInstallmentRequest] = useState(false);
   const [showSollecita, setShowSollecita] = useState(false);
   const [sollecitando, setSollecitando] = useState(false);
   const [sendingNotif, setSendingNotif] = useState(false);
@@ -1083,8 +1093,9 @@ export default function PraticaDetailPage() {
   };
 
   // Invia email richiesta documenti (senza rigenerare il codice)
-  const sendDocumentRequest = async (options: { onlyFinancing?: boolean } = {}) => {
+  const sendDocumentRequest = async (options: { onlyFinancing?: boolean; onlyInstallments?: boolean } = {}) => {
     const onlyFinancing = options.onlyFinancing === true;
+    const onlyInstallments = options.onlyInstallments === true;
     if (!practice || !accessCode) return;
     const client = (practice as Practice & { clients?: { email: string } }).clients;
     if (!client?.email) { toast.error('Il cliente non ha un email'); return; }
@@ -1143,7 +1154,7 @@ export default function PraticaDetailPage() {
             document,
           ] as const)
       ).values());
-      const requestedQuestions = onlyFinancing
+      const requestedQuestions = onlyFinancing || onlyInstallments
         ? []
         : Array.from(new Map(
           [...loadedPendingQuestions, ...(questions ?? [])]
@@ -1154,8 +1165,10 @@ export default function PraticaDetailPage() {
         ).values());
       const filteredDocs = onlyFinancing
         ? requestedDocs.filter(document => isFinancingRequestDocument(document))
-        : requestedDocs;
-      const filteredQuestions = onlyFinancing ? [] : requestedQuestions;
+        : onlyInstallments
+          ? requestedDocs.filter(document => isInstallmentRequestDocument(document))
+          : requestedDocs;
+      const filteredQuestions = onlyFinancing || onlyInstallments ? [] : requestedQuestions;
       const docNames = filteredDocs.map((document: { nome: string }) => document.nome);
       const questionTexts = filteredQuestions.map((question: { domanda: string }) => question.domanda);
       if (docNames.length === 0 && questionTexts.length === 0) {
@@ -1177,7 +1190,9 @@ export default function PraticaDetailPage() {
           company_name: (practice as Practice & { clients?: { ragione_sociale: string } }).clients?.ragione_sociale ?? undefined,
           subject_override: onlyFinancing
             ? `Richiesta situazione finanziamenti — ${(practice as Practice & { clients?: { ragione_sociale: string } }).clients?.ragione_sociale ?? practice.numero_pratica}`
-            : `Richiesta documentale — ${(practice as Practice & { clients?: { ragione_sociale: string } }).clients?.ragione_sociale ?? practice.numero_pratica}`,
+            : onlyInstallments
+              ? `Richiesta rateizzazioni — ${(practice as Practice & { clients?: { ragione_sociale: string } }).clients?.ragione_sociale ?? practice.numero_pratica}`
+              : `Richiesta documentale — ${(practice as Practice & { clients?: { ragione_sociale: string } }).clients?.ragione_sociale ?? practice.numero_pratica}`,
           // La copia e le risposte del cliente devono arrivare all'agente assegnato.
           cc: getAssignedAgentEmail(practice),
           reply_to: getAssignedAgentEmail(practice),
@@ -1204,7 +1219,9 @@ export default function PraticaDetailPage() {
         practice_id: practice.id,
         action: onlyFinancing
           ? 'richiesta_finanziamenti_cliente_inviata'
-          : 'richiesta_documentale_cliente_inviata',
+          : onlyInstallments
+            ? 'richiesta_rateizzazioni_cliente_inviata'
+            : 'richiesta_documentale_cliente_inviata',
         actor_id: user?.id ?? null,
         actor_nome: consultantName,
         actor_ruolo: 'admin',
@@ -1213,6 +1230,7 @@ export default function PraticaDetailPage() {
           domande: questionTexts,
           destinatario: client.email,
           solo_finanziamenti: onlyFinancing,
+          solo_rateizzazioni: onlyInstallments,
           integration_request_ids: integrationRequestIds,
         },
       });
@@ -1272,6 +1290,50 @@ export default function PraticaDetailPage() {
       toast.error('Errore aggiunta richiesta finanziamenti: ' + (error instanceof Error ? error.message : String(error)));
     } finally {
       setAddingFinancingRequest(false);
+    }
+  };
+
+  const addInstallmentRequest = async () => {
+    if (!id || !practice) return;
+    const existing = documents.find(isInstallmentRequestDocument);
+    if (existing) {
+      if (existing.status === 'caricato' || existing.status === 'approvato') {
+        toast.info('La situazione rateizzazioni è già stata ricevuta dal cliente.');
+      } else {
+        toast.info('La richiesta rateizzazioni è già presente. Inviala al cliente con “Invia Richiesta Documenti”.');
+      }
+      return;
+    }
+
+    setAddingInstallmentRequest(true);
+    try {
+      const { error } = await supabase.from('practice_documents').insert({
+        practice_id: id,
+        nome: 'Rateizzazioni in corso',
+        descrizione: 'Indicare le rateizzazioni attive verso INPS, Erario o altri enti nel menu Rateizzazioni.',
+        tipo: 'standard',
+        obbligatorio: true,
+        status: 'richiesto',
+      });
+      if (error) throw error;
+
+      await supabase.from('practice_activity_log').insert({
+        practice_id: id,
+        action: 'richiesta_rateizzazioni_cliente_preparata',
+        actor_id: user?.id ?? null,
+        actor_nome: user?.email ?? 'Consulente',
+        actor_ruolo: isSuperAdmin ? 'super_admin' : isConsulente ? 'consulente' : 'agente',
+        metadata: {
+          richiesta: 'Rateizzazioni in corso',
+          modalita: 'tabella_portale_cliente',
+        },
+      });
+      await load();
+      await sendDocumentRequest({ onlyInstallments: true });
+    } catch (error) {
+      toast.error('Errore aggiunta richiesta rateizzazioni: ' + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      setAddingInstallmentRequest(false);
     }
   };
 
@@ -3118,6 +3180,35 @@ export default function PraticaDetailPage() {
                       </div>
                     );
                   })()}
+                  {(() => {
+                    const installmentRequest = documents.find(isInstallmentRequestDocument);
+                    const installmentCompleted = installmentRequest
+                      && (installmentRequest.status === 'caricato' || installmentRequest.status === 'approvato');
+                    return (
+                      <div className="space-y-1.5">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="w-full gap-2 border-amber-300 text-amber-800 hover:bg-amber-50"
+                          onClick={() => installmentRequest
+                            ? sendDocumentRequest({ onlyInstallments: true })
+                            : addInstallmentRequest()}
+                          disabled={addingInstallmentRequest || sendingEmail || Boolean(installmentCompleted)}
+                        >
+                          {addingInstallmentRequest
+                            ? <><RefreshCw className="w-3.5 h-3.5 animate-spin" /> Aggiunta in corso…</>
+                            : installmentCompleted
+                              ? <><CheckCircle className="w-3.5 h-3.5" /> Rateizzazioni ricevute</>
+                              : installmentRequest
+                                ? <><Mail className="w-3.5 h-3.5" /> Invia richiesta rateizzazioni</>
+                                : <><PlusCircle className="w-3.5 h-3.5" /> Richiedi rateizzazioni al cliente</>}
+                        </Button>
+                        <p className="text-[11px] text-muted-foreground text-center">
+                          Il cliente compilerà la tabella dal menu <strong>Rateizzazioni</strong> del portale.
+                        </p>
+                      </div>
+                    );
+                  })()}
                 </>
               ) : (
                 <Button className="w-full gap-2" size="sm" onClick={generateAccessCode}>
@@ -3139,6 +3230,7 @@ export default function PraticaDetailPage() {
               <TabsTrigger value="documenti" className="h-auto min-h-8 justify-start px-2 py-1.5 text-left text-xs leading-tight whitespace-normal">📄 Documenti ({documents.length})</TabsTrigger>
               <TabsTrigger value="banche" className="h-auto min-h-8 justify-start px-2 py-1.5 text-left text-xs leading-tight whitespace-normal">🏦 Banche {practiceBanks.length > 0 ? `(${practiceBanks.length})` : ''}</TabsTrigger>
               <TabsTrigger value="finanziamenti" className="h-auto min-h-8 justify-start px-2 py-1.5 text-left text-xs leading-tight whitespace-normal">💳 Finanziamenti {financing.length > 0 ? `(${financing.length})` : ''}</TabsTrigger>
+              <TabsTrigger value="rateizzazioni" className="h-auto min-h-8 justify-start px-2 py-1.5 text-left text-xs leading-tight whitespace-normal">🧾 Rateizzazioni</TabsTrigger>
               <TabsTrigger value="analisi" className="h-auto min-h-8 justify-start px-2 py-1.5 text-left text-xs leading-tight whitespace-normal">📈 Analisi Finanziaria</TabsTrigger>
               <TabsTrigger value="grafici" className="h-auto min-h-8 justify-start px-2 py-1.5 text-left text-xs leading-tight whitespace-normal">📊 Grafici</TabsTrigger>
               <TabsTrigger value="partecipogramma" className="h-auto min-h-8 justify-start px-2 py-1.5 text-left text-xs leading-tight whitespace-normal">🌳 Partecipogramma</TabsTrigger>
@@ -4587,6 +4679,15 @@ export default function PraticaDetailPage() {
                     </Button>
                   )}
                 </div>
+              )}
+            </TabsContent>
+
+            <TabsContent value="rateizzazioni" className="mt-3 space-y-3">
+              {id && (
+                <PracticeInstallmentsPanel
+                  practiceId={id}
+                  canEdit={canEdit || isConsulente}
+                />
               )}
             </TabsContent>
 

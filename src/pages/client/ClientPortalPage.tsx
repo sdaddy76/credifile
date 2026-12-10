@@ -44,6 +44,7 @@ import {
   type BusinessRelationshipRow,
 } from '@/lib/businessRelationships';
 import { AnalisiCostiBancari } from '@/components/AnalisiCostiBancari';
+import { PracticeInstallmentsPanel } from '@/components/PracticeInstallmentsPanel';
 
 interface ClientSession {
   practiceId: string;
@@ -128,6 +129,14 @@ const isBankSituationRequestDocument = (doc: PracticeDocument) => {
 
   return normalizedName.includes('situazione')
     && normalizedName.includes('banc');
+};
+
+const isInstallmentRequestDocument = (doc: PracticeDocument) => {
+  const normalizedName = doc.nome
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase('it-IT');
+  return normalizedName.includes('rateizzazion');
 };
 
 export default function ClientPortalPage() {
@@ -1022,9 +1031,11 @@ export default function ClientPortalPage() {
   const openIntegrationRequests = integrationRequests.filter(request => request.status === 'open');
 
   const financingRequestDocs = documents.filter(isFinancingRequestDocument);
+  const installmentRequestDocs = documents.filter(isInstallmentRequestDocument);
   const bankSituationRequestDocs = documents.filter(isBankSituationRequestDocument);
   const uploadDocuments = documents.filter(doc => (
     !isFinancingRequestDocument(doc)
+    && !isInstallmentRequestDocument(doc)
     && !isBankSituationRequestDocument(doc)
     && (doc.input_type ?? 'upload') === 'upload'
   ));
@@ -1035,8 +1046,11 @@ export default function ClientPortalPage() {
     || doc.input_type === 'suppliers'
   );
   const showFinancingSection = financingRequestDocs.length > 0;
+  const showInstallmentSection = installmentRequestDocs.length > 0;
   const financingRequestCompleted = showFinancingSection
     && financingRequestDocs.every(doc => doc.status === 'caricato' || doc.status === 'approvato');
+  const installmentRequestCompleted = showInstallmentSection
+    && installmentRequestDocs.every(doc => doc.status === 'caricato' || doc.status === 'approvato');
   const showBankSituationSection = bankSituationRequestDocs.length > 0;
   const bankSituationCompleted = showBankSituationSection
     && bankSituationRequestDocs.every(doc => doc.status === 'caricato' || doc.status === 'approvato');
@@ -1067,6 +1081,7 @@ export default function ClientPortalPage() {
     ['#domande-consulente', 'Domande', clientQuestions.length > 0],
     ['#situazione-banche', 'Banche', showBankSituationSection],
     ['#finanziamenti', 'Finanziamenti', showFinancingSection],
+    ['#rateizzazioni', 'Rateizzazioni', showInstallmentSection],
     ['#costi-bancari', 'Costi bancari', true],
   ];
 
@@ -1978,6 +1993,61 @@ export default function ClientPortalPage() {
             </Button>
           </CardContent>
         </Card>
+        )}
+
+        {showInstallmentSection && (
+          <Card id="rateizzazioni" className="scroll-mt-24 border-border">
+            <CardHeader className="pb-3">
+              <div className="flex items-center justify-between gap-2">
+                <CardTitle className="text-base flex items-center gap-2">
+                  🧾 Rateizzazioni in corso
+                </CardTitle>
+                <Badge className={installmentRequestCompleted
+                  ? 'bg-green-100 text-green-700 border-green-200 text-xs'
+                  : 'bg-amber-100 text-amber-700 border-amber-200 text-xs'
+                }>
+                  {installmentRequestCompleted ? 'Risposta' : 'Richiesto'}
+                </Badge>
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Indica le rateizzazioni attive verso INPS, Erario, INAIL, Comune o altri enti.
+              </p>
+            </CardHeader>
+            <CardContent className="pb-4">
+              {!privacyConsentAcceptedAt ? (
+                <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+                  Per consultare o inserire le rateizzazioni, accetta prima l’autorizzazione privacy della pratica.
+                </p>
+              ) : practiceId && session ? (
+                <PracticeInstallmentsPanel
+                  practiceId={practiceId}
+                  canEdit
+                  clientAccess={{ accessCode: session.codice, email: session.email }}
+                  onSaved={async () => {
+                    const pendingIds = installmentRequestDocs
+                      .filter(doc => doc.status === 'richiesto' || doc.status === 'rifiutato')
+                      .map(doc => doc.id);
+                    if (pendingIds.length > 0) {
+                      const { error } = await supabase
+                        .from('practice_documents')
+                        .update({
+                          status: 'caricato',
+                          uploaded_at: new Date().toISOString(),
+                          note_rifiuto: null,
+                        })
+                        .in('id', pendingIds)
+                        .eq('practice_id', practiceId);
+                      if (error) {
+                        toast.error('Rateizzazioni salvate, ma la richiesta non è stata aggiornata: ' + error.message);
+                        return;
+                      }
+                    }
+                    await load();
+                  }}
+                />
+              ) : null}
+            </CardContent>
+          </Card>
         )}
 
         {/* ── Carica i tuoi Documenti ─────────────────────────────────────── */}
