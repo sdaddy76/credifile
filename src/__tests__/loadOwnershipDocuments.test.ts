@@ -37,9 +37,14 @@ interface MockBuilder {
   abortSignal: jest.Mock;
 }
 
-function mockDatabase(files = [clientFile, betaFile]) {
+function mockDatabase(files = [clientFile, betaFile], visuraJson = client.visura_json) {
   const calls: { table: string; filters: [string, unknown][]; ranges: number[] }[] = [];
   (supabase.from as jest.Mock).mockImplementation((table: string) => {
+    if (table === 'clients') return {
+      select: () => ({ eq: () => ({ abortSignal: () => ({
+        maybeSingle: async () => ({ data: { visura_json: visuraJson }, error: null as Error | null }),
+      }) }) }),
+    };
     const call = { table, filters: [] as [string, unknown][], ranges: [] as number[] };
     calls.push(call);
     const builder: MockBuilder = {
@@ -104,6 +109,24 @@ describe('lettura visure del cliente', () => {
     expect(result.fileCount).toBe(2);
   });
 
+  it('rilegge le visure collegate salvate anche quando i props sono precedenti all’upload', async () => {
+    mockDatabase([clientFile], {
+      ...client.visura_json,
+      partecipogramma_visure: [{
+        storage_path: 'clienti/client-one/visura/beta.pdf', nome_file: 'beta.pdf',
+        uploaded_at: '2026-12-14T10:00:00Z',
+      }],
+    });
+    (extractPdfText as jest.Mock)
+      .mockResolvedValueOnce(text('ALFA SRL', client.piva, 'BETA HOLDING SRL', '09876543210', '60%'))
+      .mockResolvedValueOnce(text('BETA HOLDING SRL', '09876543210', 'ROSSI MARIO', 'RSSMRA80A01H501Z', '100%'));
+    const result = await loadOwnershipDocuments(client, jest.fn(), new AbortController().signal);
+    expect(result.documents).toHaveLength(2);
+    expect(result.documents[1].companyName).toContain('BETA');
+    expect(result.documents[1].id).toBe('clienti/client-one/visura/beta.pdf');
+    expect(result.warnings).toEqual([]);
+  });
+
   it('non presenta il CF numerico come partita IVA se questa non è indicata', async () => {
     mockDatabase([clientFile]);
     (extractPdfText as jest.Mock).mockResolvedValueOnce(`
@@ -120,7 +143,7 @@ describe('lettura visure del cliente', () => {
 
   it('non legge file se la ricerca delle pratiche fallisce', async () => {
     (supabase.from as jest.Mock).mockReturnValue({
-      select: () => ({ eq: () => ({ order: () => ({ range: () => ({ abortSignal: async () => ({ data: null as unknown[] | null, error: new Error('Accesso negato') }) }) }) }) }),
+      select: () => ({ eq: () => ({ abortSignal: () => ({ maybeSingle: async () => ({ data: null as { visura_json: unknown } | null, error: new Error('Accesso negato') }) }) }) }),
     });
     await expect(loadOwnershipDocuments(client, jest.fn(), new AbortController().signal)).rejects.toThrow('Accesso negato');
     expect(supabase.storage.from).not.toHaveBeenCalled();

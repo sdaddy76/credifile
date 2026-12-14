@@ -55,6 +55,22 @@ export function getClientVisuraReference(value: unknown): ClientVisuraReference 
   };
 }
 
+/** Riferimenti separati: non sostituiscono mai la visura/anagrafica principale. */
+export function getRelatedVisuraReferences(value: unknown, clientId: string): ClientVisuraReference[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+  const candidates = (value as Record<string, unknown>).partecipogramma_visure;
+  if (!Array.isArray(candidates)) return [];
+  const references = new Map<string, ClientVisuraReference>();
+  candidates.forEach(candidate => {
+    const ref = getClientVisuraReference({ client_visura: candidate });
+    if (ref && ref.storage_path.startsWith(`clienti/${clientId}/visura/`)
+      && !ref.storage_path.split('/').some(segment => segment === '.' || segment === '..')) {
+      references.set(ref.storage_path, ref);
+    }
+  });
+  return [...references.values()];
+}
+
 export function buildPracticeDocumentRows(
   practiceId: string,
   templates: PracticeTemplate[],
@@ -80,6 +96,7 @@ export function buildPracticeDocumentRows(
 export async function saveClientVisura(
   clientId: string,
   file: File,
+  purpose: 'primary' | 'related' = 'primary',
 ): Promise<ClientVisuraReference> {
   const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
   if (sessionError) throw sessionError;
@@ -89,9 +106,10 @@ export async function saveClientVisura(
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
-      'Content-Type': file.type || 'application/pdf',
+      'Content-Type': purpose === 'related' ? 'application/pdf' : file.type || 'application/pdf',
       'X-Client-Id': clientId,
       'X-File-Name': encodeURIComponent(file.name),
+      ...(purpose === 'related' ? { 'X-Visura-Purpose': 'related' } : {}),
     },
     body: file,
   });

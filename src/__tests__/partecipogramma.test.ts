@@ -14,6 +14,26 @@ const doc = (id: string, companyId: string, owners: [string, string, string][], 
 });
 
 describe('partecipogramma: identità e quote', () => {
+  it('estende l’albero su più livelli con le visure collegate senza perdere i dati verificati del cliente', () => {
+    const graph = buildOwnershipGraph(client, [
+      doc('ALFA', client.piva, [['BETA', '09876543210', '60%']]),
+      doc('BETA', '09876543210', [['GAMMA', '12345678901', '100%']]),
+      doc('GAMMA', '12345678901', [['ROSSI MARIO', 'RSSMRA80A01H501Z', '100%']]),
+    ]);
+    expect(graph.activeDocuments).toHaveLength(3);
+    expect(graph.edges).toHaveLength(3);
+    expect(graph.nodes.filter(node => node.kind === 'company')).toHaveLength(3);
+    expect(graph.warnings.some(warning => warning.includes('nessun collegamento documentato'))).toBe(false);
+  });
+
+  it('non inventa collegamenti per una società estranea, anche con lo stesso nome', () => {
+    const graph = buildOwnershipGraph(client, [
+      doc('ALFA SRL', client.piva, [['ROSSI', 'RSSMRA80A01H501Z', '100%']]),
+      doc('ALFA SRL', '09876543210', [['BIANCHI', 'BNCGNN80A01H501Z', '100%']]),
+    ]);
+    expect(graph.nodes.filter(node => node.kind === 'company')).toHaveLength(2);
+    expect(graph.warnings.some(warning => warning.includes('nessun collegamento documentato'))).toBe(true);
+  });
   it('raccoglie tutte le annualità dei bilanci, ordinate dalla più recente e senza duplicare l’anno', () => {
     const revenues = buildCompanyRevenueHistory([
       { ragione_sociale: 'Alfa S.r.l.', ricavi_vendite: 1200, anno_esercizio: 2023 },

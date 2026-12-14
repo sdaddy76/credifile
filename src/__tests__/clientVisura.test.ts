@@ -5,10 +5,21 @@ jest.mock('@/lib/supabase', () => ({
 import {
   buildPracticeDocumentRows,
   getClientVisuraReference,
+  getRelatedVisuraReferences,
   isVisuraDocumentName,
 } from '@/lib/clientVisura';
 
 describe('clientVisura', () => {
+  it('legge riferimenti collegati validi, unici e limitati al cliente', () => {
+    const valid = { storage_path: 'clienti/one/visura/beta.pdf', nome_file: 'beta.pdf', uploaded_at: '2026-12-14' };
+    expect(getRelatedVisuraReferences({ partecipogramma_visure: [
+      valid, valid, null, { nome_file: 'mancante.pdf' },
+      { ...valid, storage_path: 'clienti/two/visura/beta.pdf' },
+      { ...valid, storage_path: 'clienti/one/visura/../other.pdf' },
+    ] }, 'one')).toEqual([expect.objectContaining(valid)]);
+    expect(getRelatedVisuraReferences({ partecipogramma_visure: {} }, 'one')).toEqual([]);
+    expect(getRelatedVisuraReferences(null, 'one')).toEqual([]);
+  });
   it.each([
     'Visura Camerale Aggiornata',
     'VISURA CAMERALE',

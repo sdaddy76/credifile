@@ -1,5 +1,6 @@
 // Handler backend per conservare la visura usata durante il censimento cliente.
 // Vive fuori da api/ per non aggiungere una Serverless Function Vercel dedicata.
+import { randomUUID } from 'node:crypto';
 
 const SUPABASE_URL = process.env.SUPABASE_URL
   || process.env.VITE_SUPABASE_URL
@@ -10,9 +11,38 @@ const MAX_FILE_BYTES = 15 * 1024 * 1024;
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Client-Id, X-File-Name',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Client-Id, X-File-Name, X-Visura-Purpose',
   'Content-Type': 'application/json',
+  'Cache-Control': 'no-store',
 };
+
+async function appendRelatedVisura(clientId, reference) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const response = await fetch(
+      `${SUPABASE_URL}/rest/v1/clients?id=eq.${encodeURIComponent(clientId)}&select=visura_json&limit=1`,
+      { headers: serviceHeaders() },
+    );
+    const rows = await readJson(response);
+    if (!response.ok || !Array.isArray(rows) || !rows[0]) throw new Error('Impossibile rileggere il cliente');
+    const original = rows[0].visura_json;
+    const current = original && typeof original === 'object' && !Array.isArray(original) ? original : {};
+    const references = Array.isArray(current.partecipogramma_visure) ? current.partecipogramma_visure : [];
+    if (references.length >= 30) throw new Error('Limite di 30 visure collegate raggiunto');
+    // Compare-and-swap: preserva upload concorrenti, visura principale e rettifiche.
+    const condition = original == null ? 'is.null' : `eq.${encodeURIComponent(JSON.stringify(original))}`;
+    const updated = await fetch(
+      `${SUPABASE_URL}/rest/v1/clients?id=eq.${encodeURIComponent(clientId)}&visura_json=${condition}&select=id`,
+      {
+        method: 'PATCH', headers: { ...serviceHeaders(), Prefer: 'return=representation' },
+        body: JSON.stringify({ visura_json: { ...current, partecipogramma_visure: [...references, reference] } }),
+      },
+    );
+    const result = await readJson(updated);
+    if (!updated.ok) throw new Error('Impossibile salvare il riferimento della visura collegata');
+    if (Array.isArray(result) && result.length === 1) return;
+  }
+  throw new Error('Cliente modificato contemporaneamente. Riprova il caricamento.');
+}
 
 const reply = (res, payload, status = 200) => res.status(status).json(payload);
 
@@ -73,6 +103,10 @@ export async function handleClientVisura(req, res) {
       originalName = String(req.headers['x-file-name'] || 'visura.pdf');
     }
     const mimeType = String(req.headers['content-type'] || 'application/pdf').split(';')[0];
+    const purpose = String(req.headers['x-visura-purpose'] || 'primary');
+    if (!['primary', 'related'].includes(purpose)) {
+      return reply(res, { success: false, error: 'Tipo di visura non valido' }, 400);
+    }
 
     if (!accessToken) return reply(res, { success: false, error: 'Sessione non autorizzata' }, 401);
     if (!/^[0-9a-f-]{36}$/i.test(clientId)) {
@@ -156,8 +190,12 @@ export async function handleClientVisura(req, res) {
     if (fileBuffer.length === 0) {
       return reply(res, { success: false, error: 'Il PDF è vuoto' }, 400);
     }
+    if (purpose === 'related' && (fileBuffer.length > 4 * 1024 * 1024
+      || fileBuffer.subarray(0, 5).toString() !== '%PDF-')) {
+      return reply(res, { success: false, error: 'Usa un PDF valido di massimo 4 MB per visura collegata' }, 400);
+    }
 
-    const storagePath = `clienti/${clientId}/visura/${Date.now()}_${safeFileName(originalName)}`;
+    const storagePath = `clienti/${clientId}/visura/${randomUUID()}_${safeFileName(originalName)}`;
     const storageResponse = await fetch(
       `${SUPABASE_URL}/storage/v1/object/practice-files/${encodeStoragePath(storagePath)}`,
       {
@@ -183,6 +221,16 @@ export async function handleClientVisura(req, res) {
       uploaded_at: new Date().toISOString(),
       uploaded_by: caller.id,
     };
+    if (purpose === 'related') {
+      try {
+        await appendRelatedVisura(clientId, reference);
+      } catch (error) {
+        await fetch(`${SUPABASE_URL}/storage/v1/object/practice-files/${encodeStoragePath(storagePath)}`,
+          { method: 'DELETE', headers: serviceHeaders() }).catch(() => undefined);
+        throw error;
+      }
+      return reply(res, { success: true, reference });
+    }
     const currentJson = client.visura_json && typeof client.visura_json === 'object' && !Array.isArray(client.visura_json)
       ? client.visura_json
       : {};

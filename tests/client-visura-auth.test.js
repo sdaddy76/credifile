@@ -116,6 +116,103 @@ test('visura server: autentica il Bearer utente senza fallback anon e mantiene i
   }
 });
 
+test('visure collegate: append protetto, concorrenza, limiti e rollback senza sostituire la principale', async () => {
+  const originalUrl = process.env.SUPABASE_URL;
+  const originalKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const originalFetch = globalThis.fetch;
+  try {
+    process.env.SUPABASE_URL = 'https://supabase.example.invalid';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-server-key';
+    const { handleClientVisura } = await import('../src/lib/clientVisuraHandler.js?related-regression');
+    let role = 'super_admin';
+    let metadata = { client_visura: { storage_path: 'primary.pdf' }, preserved: true };
+    let conflicts = 0;
+    let failWrite = false;
+    let writes = 0;
+    let deletes = 0;
+    globalThis.fetch = async (url, options = {}) => {
+      const path = String(url);
+      if (path.endsWith('/auth/v1/user')) return jsonResponse({ id: callerId });
+      if (path.includes('/admin_profiles?')) return jsonResponse([{ ruolo: role }]);
+      if (path.includes('/practices?')) return jsonResponse([]);
+      if (path.includes('/clients?') && !options.method) {
+        return jsonResponse([{ id: clientId, created_by: 'other', visura_json: metadata }]);
+      }
+      if (path.includes('/storage/v1/object/') && options.method === 'POST') {
+        writes += 1;
+        assert.ok(path.includes(`/clienti/${clientId}/visura/`));
+        return jsonResponse({});
+      }
+      if (path.includes('/storage/v1/object/') && options.method === 'DELETE') {
+        deletes += 1;
+        return jsonResponse({});
+      }
+      if (path.includes('/clients?') && options.method === 'PATCH') {
+        assert.ok(path.includes('&visura_json='));
+        assert.equal(options.headers.Prefer, 'return=representation');
+        if (failWrite) return jsonResponse({}, 500);
+        if (conflicts > 0) {
+          conflicts -= 1;
+          metadata = { ...metadata, concurrent: true };
+          return jsonResponse([]);
+        }
+        const updated = JSON.parse(options.body).visura_json;
+        assert.equal(updated.client_visura.storage_path, 'primary.pdf');
+        assert.equal(updated.preserved, true);
+        metadata = updated;
+        return jsonResponse([{ id: clientId }]);
+      }
+      throw new Error(`Unexpected mock ${options.method || 'GET'} ${path}`);
+    };
+    const request = (body = pdf) => ({ method: 'POST', body, headers: {
+      authorization: 'Bearer mock-user-session', 'x-client-id': clientId,
+      'x-file-name': 'collegata.pdf', 'content-type': 'application/pdf', 'x-visura-purpose': 'related',
+    } });
+    for (const count of [1, 2]) {
+      if (count === 2) conflicts = 1;
+      const response = responseMock();
+      await handleClientVisura(request(), response);
+      assert.equal(response.statusCode, 200);
+      assert.equal(metadata.partecipogramma_visure.length, count);
+    }
+    assert.equal(metadata.concurrent, true);
+    assert.equal(writes, 2);
+    const originalReferences = [...metadata.partecipogramma_visure];
+    failWrite = true;
+    const failed = responseMock();
+    await handleClientVisura(request(), failed);
+    assert.equal(failed.statusCode, 500);
+    assert.equal(deletes, 1);
+    assert.deepEqual(metadata.partecipogramma_visure, originalReferences);
+    failWrite = false;
+    const beforeInvalid = writes;
+    for (const invalid of [Buffer.from('not-pdf'), Buffer.alloc(4 * 1024 * 1024 + 1)]) {
+      const response = responseMock();
+      await handleClientVisura(request(invalid), response);
+      assert.equal(response.statusCode, 400);
+    }
+    assert.equal(writes, beforeInvalid);
+    role = 'agente';
+    const forbidden = responseMock();
+    await handleClientVisura(request(), forbidden);
+    assert.equal(forbidden.statusCode, 403);
+    assert.equal(writes, beforeInvalid);
+    role = 'super_admin';
+    metadata.partecipogramma_visure = Array.from({ length: 30 }, () => originalReferences[0]);
+    const capped = responseMock();
+    await handleClientVisura(request(), capped);
+    assert.equal(capped.statusCode, 500);
+    assert.match(capped.payload.error, /30 visure/);
+    assert.equal(deletes, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = originalUrl;
+    if (originalKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = originalKey;
+  }
+});
+
 async function loadClientFunction(supabase, fetchMock) {
   const source = await readFile(new URL('../src/lib/clientVisura.ts', import.meta.url), 'utf8');
   const javascript = ts.transpileModule(
@@ -177,4 +274,15 @@ test('visura client: non ritenta permessi, errori di salvataggio o autenticazion
     assert.equal(requests, status === 401 ? 2 : 1);
     assert.equal(refreshes, status === 401 ? 1 : 0);
   }
+});
+
+test('visura client: indica esplicitamente il caricamento collegato al server', async () => {
+  const supabase = { auth: {
+    getSession: async () => ({ data: { session: { access_token: 'session' } }, error: null }),
+  } };
+  const save = await loadClientFunction(supabase, async (url, options) => {
+    assert.equal(options.headers['X-Visura-Purpose'], 'related');
+    return jsonResponse({ success: true, reference: { storage_path: 'related.pdf' } });
+  });
+  assert.equal((await save(clientId, { name: 'related.pdf', type: 'application/pdf' }, 'related')).storage_path, 'related.pdf');
 });

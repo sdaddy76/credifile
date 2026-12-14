@@ -1,12 +1,14 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Banknote, Building2, Check, GitBranch, Loader2, RefreshCw, RotateCcw, Save, UserRound, ZoomIn, ZoomOut } from 'lucide-react';
+import { AlertCircle, Banknote, Building2, Check, GitBranch, Loader2, RefreshCw, RotateCcw, Save, Upload, UserRound, ZoomIn, ZoomOut } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { loadOwnershipDocuments } from '@/lib/loadOwnershipDocuments';
+import { saveClientVisura } from '@/lib/clientVisura';
+import { extractPdfText } from '@/lib/parseVisura';
 import {
   buildCompanyRevenueHistory, buildOwnershipGraph, companyRevenueNameKey, layoutOwnershipCompanies, ownershipBreakdown,
-  ownershipShareOverrideKey, parseOwnershipPercentage,
+  ownershipCompanyIdentifiers, ownershipShareOverrideKey, parseOwnershipPercentage,
   type CompanyRevenue, type OwnershipDocument, type OwnershipNode, type OwnershipShareOverrides,
 } from '@/lib/partecipogramma';
 import { supabase } from '@/lib/supabase';
@@ -158,6 +160,11 @@ export default function Partecipogramma({ client, practiceId }: { client: Client
   const [savingShareKey, setSavingShareKey] = useState<string | null>(null);
   const [companyRevenues, setCompanyRevenues] = useState<Map<string, CompanyRevenue[]>>(new Map());
   const [revenueLoadError, setRevenueLoadError] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState('');
+  const [uploadErrors, setUploadErrors] = useState<string[]>([]);
+  const uploadInput = useRef<HTMLInputElement>(null);
+  const uploadBusy = useRef(false);
   const viewport = useRef<HTMLDivElement>(null);
   const arrowId = useId().replace(/:/g, '');
   const clientId = client.id;
@@ -236,6 +243,48 @@ export default function Partecipogramma({ client, practiceId }: { client: Client
     return new Map(ids.map((id, index) => [id, slicePalette[index % slicePalette.length]]));
   }, [graph]);
   const activeIds = new Set(graph.activeDocuments.map(doc => doc.id));
+  const missingVisure = graph.nodes.filter(node => node.kind === 'company' && !node.source);
+
+  const uploadRelatedVisure = async (files: File[]) => {
+    if (!files.length || uploadBusy.current) return;
+    uploadBusy.current = true;
+    setUploading(true);
+    setUploadErrors([]);
+    const failures: string[] = [];
+    let saved = 0;
+    try {
+      for (const [index, file] of files.entries()) {
+        setUploadProgress(`Visura ${index + 1} di ${files.length}: ${file.name}`);
+        try {
+          if (!/\.pdf$/i.test(file.name) || file.size === 0 || file.size > 4 * 1024 * 1024) {
+            throw new Error('Seleziona un PDF non vuoto, di massimo 4 MB.');
+          }
+          const bytes = await file.arrayBuffer();
+          const signature = String.fromCharCode(...new Uint8Array(bytes, 0, Math.min(5, bytes.byteLength)));
+          if (signature !== '%PDF-') throw new Error('Il file non è un PDF valido.');
+          const text = await extractPdfText(bytes);
+          if (text.replace(/\s/g, '').length < 50) throw new Error('PDF scansionato o illeggibile: occorre una versione con testo/OCR.');
+          if (!ownershipCompanyIdentifiers(text).length) {
+            throw new Error('CF/P.IVA della società non riconosciuto: verifica la visura prima del caricamento.');
+          }
+          await saveClientVisura(client.id, file, 'related');
+          saved += 1;
+        } catch (err) {
+          failures.push(`${file.name}: ${err instanceof Error ? err.message : 'Caricamento non riuscito'}`);
+        }
+      }
+      setUploadErrors(failures);
+      if (saved) {
+        toast.success(`${saved === 1 ? 'Visura collegata salvata' : `${saved} visure collegate salvate`}. Aggiornamento del partecipogramma…`);
+        setRefresh(value => value + 1);
+      }
+      if (failures.length) toast.error(`${failures.length} file non caricati. Consulta i dettagli.`);
+    } finally {
+      uploadBusy.current = false;
+      setUploading(false);
+      setUploadProgress('');
+    }
+  };
 
   const persistShareOverrides = async (nextOverrides: OwnershipShareOverrides, key: string) => {
     setSavingShareKey(key);
@@ -284,9 +333,38 @@ export default function Partecipogramma({ client, practiceId }: { client: Client
             <h2 className="font-semibold flex items-center gap-2"><GitBranch className="h-5 w-5 text-primary" /> Partecipogramma</h2>
             <p className="text-sm text-muted-foreground mt-1">{client.ragione_sociale} · partecipazioni dalle visure caricate</p>
           </div>
-          <Button variant="outline" size="sm" disabled={loading} onClick={() => setRefresh(value => value + 1)} className="gap-2">
+          <Button variant="outline" size="sm" disabled={loading || uploading} onClick={() => setRefresh(value => value + 1)} className="gap-2">
             <RefreshCw className="w-4 h-4" /> Rileggi visure
           </Button>
+        </div>
+
+        <div className="rounded-lg border border-dashed bg-muted/20 p-4 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-sm font-medium">Visure delle società collegate</p>
+              <p className="mt-1 text-xs text-muted-foreground">Carica anche più visure insieme per dettagliare soci, quote e amministratori. Restano salvate per questo cliente, senza sostituire la visura principale.</p>
+            </div>
+            <input ref={uploadInput} type="file" multiple accept=".pdf,application/pdf" className="sr-only"
+              aria-label="Seleziona le visure PDF delle società collegate"
+              disabled={loading || uploading}
+              onChange={event => {
+                const files = Array.from(event.target.files ?? []);
+                event.target.value = '';
+                void uploadRelatedVisure(files);
+              }} />
+            <Button type="button" size="sm" className="gap-2" disabled={loading || uploading}
+              onClick={() => uploadInput.current?.click()}>
+              {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+              {uploading ? 'Caricamento…' : 'Carica visure collegate'}
+            </Button>
+          </div>
+          <p className="text-xs text-muted-foreground">PDF con testo selezionabile · massimo 4 MB per file e 30 visure aggiuntive. I collegamenti vengono riconosciuti tramite CF/P.IVA; società non riconducibili al cliente sono segnalate, non collegate per supposizione.</p>
+          {!loading && missingVisure.length > 0 && <p className="text-xs text-muted-foreground">Visure ancora mancanti: {missingVisure.map(node => node.name).join(', ')}.</p>}
+          {uploading && <p role="status" aria-live="polite" className="text-xs">{uploadProgress}</p>}
+          {uploadErrors.length > 0 && <div role="alert" className="text-sm text-destructive">
+            <p className="font-medium">File non caricati (gli altri restano salvati):</p>
+            <ul className="mt-1 list-disc pl-5 text-xs space-y-1">{uploadErrors.map((message, index) => <li key={index}>{message}</li>)}</ul>
+          </div>}
         </div>
 
         {loading ? (
@@ -305,8 +383,8 @@ export default function Partecipogramma({ client, practiceId }: { client: Client
                 <GitBranch className="w-9 h-9 mx-auto mb-3 text-muted-foreground" />
                 <p className="font-medium">Nessuna visura utilizzabile per il grafico</p>
                 <p className="text-sm text-muted-foreground mt-2 max-w-xl mx-auto">
-                  Carica la visura nell’anagrafica cliente oppure nei documenti di una sua pratica, usando una voce o un nome file che contenga “visura”.
-                  Per estendere l’albero, carica anche le visure delle società collegate. Sono supportati PDF con testo selezionabile.
+                  Carica la visura nell’anagrafica cliente oppure usa “Carica visure collegate” qui sopra per aggiungere le altre società.
+                  Sono supportati PDF con testo selezionabile.
                 </p>
               </div>
             ) : (

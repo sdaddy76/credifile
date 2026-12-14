@@ -260,6 +260,23 @@ export function buildOwnershipGraph(
   if (edges.some(edge => edge.percentage === null)) warnings.push('Alcune percentuali non sono disponibili o non sono valide: non vengono calcolate da importi nominali.');
   if ([...nodes.values()].some(node => node.kind === 'unknown')) warnings.push('I soggetti senza codice fiscale non sono unificati, anche se hanno lo stesso nome.');
   if (activeDocuments.length && !nodes.get(clientKey)?.source) warnings.push('Nessuna visura è stata associata con certezza al CF/P.IVA del cliente. Verificare gli identificativi in anagrafica: i collegamenti non sono dedotti dal solo nome.');
+  // Una fonte caricata non prova da sola il collegamento con il cliente.
+  const neighbours = new Map<string, string[]>();
+  edges.forEach(edge => {
+    neighbours.set(edge.owner, [...(neighbours.get(edge.owner) ?? []), edge.company]);
+    neighbours.set(edge.company, [...(neighbours.get(edge.company) ?? []), edge.owner]);
+  });
+  const connected = new Set([clientKey]);
+  const queue = [clientKey];
+  for (let index = 0; index < queue.length; index += 1) {
+    (neighbours.get(queue[index]) ?? []).forEach(id => {
+      if (!connected.has(id)) { connected.add(id); queue.push(id); }
+    });
+  }
+  activeDocuments.forEach(document => {
+    const key = find(identifiers(document.identifiers)[0]);
+    if (!connected.has(key)) warnings.push(`${document.companyName}: nessun collegamento documentato con il cliente tramite CF/P.IVA dei soci. La società è mostrata separatamente; verificare eventuali visure mancanti.`);
+  });
   return { nodes: [...nodes.values()], edges, activeDocuments, warnings };
 }
 

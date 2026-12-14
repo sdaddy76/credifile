@@ -1,5 +1,5 @@
 import { supabase } from './supabase';
-import { getClientVisuraReference, isVisuraDocumentName } from './clientVisura';
+import { getClientVisuraReference, getRelatedVisuraReferences, isVisuraDocumentName } from './clientVisura';
 import { extractPdfText, parseVisuraCompleta } from './parseVisura';
 import { normalizeTaxId, ownershipCompanyIdentity, ownershipCompanyIdentifiers, ownershipDocumentDate, type OwnershipDocument } from './partecipogramma';
 import type { Client } from './types';
@@ -16,9 +16,11 @@ export function selectVisuraFiles(
   files: VisuraFile[],
   documentNames: Map<string, string>,
   clientFile?: VisuraFile,
+  relatedFiles: VisuraFile[] = [],
 ): VisuraFile[] {
   const selected = new Map<string, VisuraFile>();
   if (clientFile) selected.set(clientFile.storage_path, clientFile);
+  relatedFiles.forEach(file => selected.set(file.storage_path, file));
   files.forEach(file => {
     if (isVisuraDocumentName(file.nome_file) || isVisuraDocumentName(documentNames.get(file.practice_document_id ?? '') ?? '')) {
       if (!selected.has(file.storage_path)) selected.set(file.storage_path, file);
@@ -31,6 +33,12 @@ export function selectVisuraFiles(
 // Le range evitano di perdere silenziosamente allegati oltre il limite Supabase.
 export async function loadOwnershipDocuments(client: Client, onProgress: (message: string) => void, signal: AbortSignal) {
   const check = () => { if (signal.aborted) throw new DOMException('Operazione annullata', 'AbortError'); };
+  check();
+  // Rileggi i metadati: i props possono precedere il caricamento appena salvato.
+  const { data: savedClient, error: clientError } = await supabase.from('clients')
+    .select('visura_json').eq('id', client.id).abortSignal(signal).maybeSingle();
+  if (clientError) throw clientError;
+  if (!savedClient) throw new Error('Cliente non disponibile o accesso non autorizzato.');
   const practiceIds: string[] = [];
   for (let offset = 0; ; offset += 500) {
     check();
@@ -60,10 +68,11 @@ export async function loadOwnershipDocuments(client: Client, onProgress: (messag
       if ((data ?? []).length < 500) break;
     }
   }
-  const ref = getClientVisuraReference(client.visura_json);
+  const ref = getClientVisuraReference(savedClient.visura_json);
   const selected = selectVisuraFiles(files, documentNames, ref ? {
     ...ref, created_at: ref.uploaded_at,
-  } : undefined);
+  } : undefined, getRelatedVisuraReferences(savedClient.visura_json, client.id)
+    .map(reference => ({ ...reference, created_at: reference.uploaded_at })));
   const documents: OwnershipDocument[] = [];
   const warnings: string[] = [];
   for (const [index, file] of selected.entries()) {
