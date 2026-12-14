@@ -49,7 +49,8 @@ function CompanyOwnership({
   onReset: (key: string) => void;
 }) {
   const breakdown = ownershipBreakdown(node);
-  const administratorName = node.details?.amministratori[0]?.nome?.trim() || 'non rilevato';
+  const administrators = node.details?.amministratori ?? [];
+  const hasCalculatedShares = node.details?.soci.some(socio => socio.percentuale_calcolata);
   let end = 0;
   const color = (id: string, missing: boolean) => missing ? 'var(--muted-foreground)' : colors.get(id) ?? slicePalette[0];
   const segments = breakdown.slices.filter(slice => (slice.percentage ?? 0) > 0).map(slice => {
@@ -119,7 +120,10 @@ function CompanyOwnership({
                       )}
                     </>
                   ) : (
-                    <span className="shrink-0 font-semibold tabular-nums">{percentageLabel(slice.percentage)}</span>
+                    <span className="shrink-0 font-semibold tabular-nums"
+                      title={socio?.percentuale_calcolata ? 'Calcolata: quota nominale / capitale o conferimenti documentati; totale delle quote verificato.' : undefined}>
+                      {percentageLabel(slice.percentage)}{socio?.percentuale_calcolata ? '*' : ''}
+                    </span>
                   )}
                 </div>
               );
@@ -131,13 +135,19 @@ function CompanyOwnership({
             )}
           </>
         )}
-        <div
-          className="mt-2 flex min-h-8 items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-1 text-[10px]"
-          title={`Amministratore Unico: ${administratorName}`}
-        >
-          <UserRound className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-          <span className="shrink-0 font-medium">Amministratore Unico</span>
-          <span className="min-w-0 truncate text-muted-foreground">{administratorName}</span>
+        {hasCalculatedShares && <p className="mt-1 text-[10px] text-muted-foreground">* Calcolata da quote nominali e capitale/conferimenti della visura.</p>}
+        <div className="mt-2 space-y-1 rounded-md border bg-muted/30 px-2 py-1 text-[10px]">
+          <div className="flex items-center gap-1.5 font-medium">
+            <UserRound className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+            Amministratori
+          </div>
+          {administrators.length ? administrators.map((administrator, index) => (
+            <div key={`${administrator.codice_fiscale || administrator.nome}:${index}`} className="min-w-0"
+              title={`${administrator.nome || 'Non rilevato'} · ${administrator.carica || 'Carica non rilevata'}`}>
+              <p className="truncate font-medium">{administrator.nome || 'Non rilevato'}</p>
+              <p className="truncate text-muted-foreground">{administrator.carica || 'Carica non rilevata'}</p>
+            </div>
+          )) : <p className="text-muted-foreground">Non rilevati nella visura</p>}
         </div>
       </div>
     </div>
@@ -452,6 +462,9 @@ export default function Partecipogramma({ client, practiceId }: { client: Client
                               )}
                             </div>
                             <span className="mt-1 block text-[11px] font-mono text-muted-foreground">CF {node.identifier || 'non rilevato'}</span>
+                            {node.source && <span className="mt-1 block text-[10px] text-muted-foreground">
+                              Situazione da visura: {node.source.documentDate ? dateLabel(node.source.documentDate) : 'data non rilevata'}
+                            </span>}
                             <CompanyOwnership
                               node={node} colors={colors} overrides={shareOverrides} drafts={shareDrafts}
                               savingKey={savingShareKey}
@@ -496,12 +509,13 @@ export default function Partecipogramma({ client, practiceId }: { client: Client
                             {selected.node.details.soci.length ? (
                               <div className="overflow-x-auto rounded border">
                                 <table className="w-full text-xs text-left">
-                                  <thead className="bg-muted/50"><tr><th className="p-2">Nome</th><th className="p-2">CF/P.IVA</th><th className="p-2">Quota</th></tr></thead>
+                                  <thead className="bg-muted/50"><tr><th className="p-2">Nome</th><th className="p-2">CF/P.IVA</th><th className="p-2">Quota nominale</th><th className="p-2">Percentuale</th></tr></thead>
                                   <tbody>{selected.node.details.soci.map((socio, index) => (
                                     <tr key={`${socio.codice_fiscale || socio.nome}-${index}`} className="border-t">
                                       <td className="p-2 font-medium">{socio.nome || 'Non rilevato'}</td>
                                       <td className="p-2 font-mono text-muted-foreground">{socio.codice_fiscale || 'Non rilevato'}</td>
-                                      <td className="p-2 whitespace-nowrap">{socio.percentuale || 'n.d.'}</td>
+                                      <td className="p-2 whitespace-nowrap">{socio.valore ? `${socio.valore} €` : 'n.d.'}</td>
+                                      <td className="p-2 whitespace-nowrap">{socio.percentuale || 'n.d.'}{socio.percentuale_calcolata ? ' (calcolata)' : ''}</td>
                                     </tr>
                                   ))}</tbody>
                                 </table>
@@ -567,7 +581,7 @@ export default function Partecipogramma({ client, practiceId }: { client: Client
                 </div>
               </details>
             )}
-            <p className="text-xs text-muted-foreground">Lettura automatica da verificare sulle visure originali. I rami rappresentano quote e diritti estratti, non certificano controllo societario o titolarità effettiva. Nessuna percentuale mancante viene inventata.</p>
+            <p className="text-xs text-muted-foreground">Lettura automatica da verificare sulle visure originali. I rami rappresentano quote e diritti riferiti alla data di ciascuna visura, non certificano controllo societario, titolarità effettiva o stato attuale delle società. Le percentuali calcolate sono segnalate e richiedono quote nominali complete e coerenti con il capitale; nessun dato mancante viene inventato.</p>
           </>
         )}
       </CardContent>

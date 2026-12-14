@@ -97,6 +97,27 @@ export function parseOwnershipPercentage(raw: string): number | null {
   return value >= 0 && value <= 100 ? value : null;
 }
 
+/** Solo proprietà piena, capitale esplicito e importi completi che lo ricostruiscono. */
+export function ownershipSharesFromNominals(soci: Socio[], capitale?: number): Socio[] {
+  if (!capitale || !Number.isFinite(capitale) || capitale <= 0 || !soci.length) return soci;
+  const identifiers = soci.map(socio => normalizeTaxId(socio.codice_fiscale));
+  if (identifiers.some(id => !id) || new Set(identifiers).size !== soci.length) return soci;
+  const amounts = soci.map(socio => {
+    if (socio.tipo_diritto !== 'proprieta' || !/^(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{1,2})?$/.test(socio.valore.trim())) return NaN;
+    return Number(socio.valore.replace(/\./g, '').replace(',', '.'));
+  });
+  if (amounts.some(amount => !Number.isFinite(amount) || amount < 0)
+    || Math.abs(amounts.reduce((sum, amount) => sum + amount, 0) - capitale) > 0.005) return soci;
+  const percentages = amounts.map(amount => Math.round(amount / capitale * 100000000) / 1000000);
+  // Non sostituire una percentuale stampata o una rettifica manuale incompatibile.
+  if (soci.some((socio, index) => socio.percentuale.trim()
+    && (parseOwnershipPercentage(socio.percentuale) === null
+      || Math.abs(parseOwnershipPercentage(socio.percentuale)! - percentages[index]) > 0.000001))) return soci;
+  return soci.map((socio, index) => socio.percentuale.trim() ? socio : {
+    ...socio, percentuale: `${percentages[index]}%`, percentuale_calcolata: true,
+  });
+}
+
 export function ownershipCompanyIdentity(text: string): { codiceFiscale: string; piva: string } {
   // Non permettere al CF di un socio di diventare un alias della partecipata.
   // L'identità deve essere nell'anagrafica, prima della sezione proprietaria.
@@ -145,12 +166,12 @@ export function buildOwnershipGraph(
     if (!companyId) return doc;
     return {
       ...doc,
-      soci: doc.soci.map((socio, index) => {
+      soci: ownershipSharesFromNominals(doc.soci.map((socio, index) => {
         const override = shareOverrides[ownershipShareOverrideKey(companyId, socio, index)];
         if (override === undefined || parseOwnershipPercentage(socio.percentuale ?? '') !== null
           || parseOwnershipPercentage(override) === null) return socio;
         return { ...socio, percentuale: `${override}%` };
-      }),
+      }), doc.capitaleSociale),
     };
   });
   // Unione soltanto per identificativi fiscali, mai per semplice omonimia.
@@ -256,8 +277,14 @@ export function buildOwnershipGraph(
       });
     });
     if (!doc.soci.length) warnings.push(`${doc.companyName}: compagine soci non rilevata nella visura.`);
+    if (doc.soci.some(socio => socio.percentuale_calcolata)) warnings.push(`${doc.companyName}: percentuali calcolate dal rapporto tra quote nominali di proprietà e capitale/conferimenti della stessa visura, con totale verificato. Non sono percentuali stampate nel documento.`);
+    const eventsHeading = [...(doc.sourceText ?? '').matchAll(/^[ \t]*\d+[\s.)-]+Fusioni,\s*scissioni[^\n]*$/gim)]
+      .find(match => !/\.{4,}/.test(match[0]));
+    if (eventsHeading && /fusione\s+mediante\s+incorporazione/i.test(doc.sourceText!.slice(eventsHeading.index))) {
+      warnings.push(`${doc.companyName}: la visura del ${doc.documentDate ?? 'data non rilevata'} riporta una fusione per incorporazione. Le altre schede possono rappresentare situazioni precedenti: verificare date e atti, senza presumere che tutte le società siano ancora autonome.`);
+    }
   });
-  if (edges.some(edge => edge.percentage === null)) warnings.push('Alcune percentuali non sono disponibili o non sono valide: non vengono calcolate da importi nominali.');
+  if (edges.some(edge => edge.percentage === null)) warnings.push('Alcune percentuali non sono disponibili o non sono valide: calcolo da importi nominali non possibile in assenza di proprietà piena, capitale e quote complete e coerenti.');
   if ([...nodes.values()].some(node => node.kind === 'unknown')) warnings.push('I soggetti senza codice fiscale non sono unificati, anche se hanno lo stesso nome.');
   if (activeDocuments.length && !nodes.get(clientKey)?.source) warnings.push('Nessuna visura è stata associata con certezza al CF/P.IVA del cliente. Verificare gli identificativi in anagrafica: i collegamenti non sono dedotti dal solo nome.');
   // Una fonte caricata non prova da sola il collegamento con il cliente.
@@ -343,7 +370,10 @@ export function layoutOwnershipCompanies(graph: OwnershipGraph, extraHeights: Ma
   let y = 24;
   [...rows.entries()].sort(([a], [b]) => a - b).forEach(([, row]) => {
     const heights = row.map(node =>
-      Math.max(390, 290 + ownershipBreakdown(node).slices.length * 30) + (extraHeights.get(node.id) ?? 0));
+      Math.max(390, 290 + ownershipBreakdown(node).slices.length * 30)
+      + Math.max(0, (node.details?.amministratori.length ?? 0) - 1) * 48
+      + (node.source ? 24 : 0)
+      + (extraHeights.get(node.id) ?? 0));
     row.forEach((node, index) => nodes.push({
       node, x: (width - row.length * 560) / 2 + index * 560 + 20, y,
       width: 520, height: heights[index],

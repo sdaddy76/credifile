@@ -17,6 +17,8 @@ export type DocumentType = 'standard' | 'banca' | 'integrazione';
 export type RequirementInputType = 'upload' | 'text' | 'contacts' | 'customers' | 'suppliers';
 
 export interface Socio {
+  tipo_diritto?: string;
+  percentuale_calcolata?: boolean;
   nome:           string;
   codice_fiscale: string;
   valore:         string;

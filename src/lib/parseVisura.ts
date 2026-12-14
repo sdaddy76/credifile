@@ -106,7 +106,7 @@ export function parseSoci(raw: string): SocioResult[] {
     .replace(/[ \t]+/g, ' ')
     .replace(/\n{3,}/g, '\n')
     .trim();
-  const END_S5 = /(?:sezione\s+(?:V|5)\b|\b5[\s.)]\s*(?:Amministrat|Organ|Organi)|organi\s+sociali|organi\s+amministrativi|rappresentanza|persone\s+che\s+esercitano|cariche\s+sociali|partecipazioni\b)/i;
+  const END_S5 = /(?:sezione\s+(?:V|5)\b|\b\d+[\s.)]\s*(?:Amministrat|Organ|Organi)|organi\s+sociali|organi\s+amministrativi|rappresentanza|persone\s+che\s+esercitano|cariche\s+sociali|partecipazioni\b)/i;
   const sectionStarts = [
     /(?:^|\n)\s*(?:sezione\s+)?(?:IV|4)[\s.\-)]*soci\s+e\s+titolari/gi,
     /(?:^|\n)\s*elenco\s+dei\s+soci\s+e\s+degli\s+altri\s+titolari/gi,
@@ -171,7 +171,8 @@ export function parseSoci(raw: string): SocioResult[] {
   const VALUE_RE = /(?:€|euro|eur)?\s*(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})|\d+(?:[.,]\d{1,2}))\s*(?:€|euro|eur)?/i;
   const PCT_RE = /(\d{1,3}(?:[.,]\d{1,4})?)\s*%/i;
   const normalizeKey = (value: string) => value.toUpperCase().replace(/[^A-Z0-9ÀÈÉÌÒÙ]/g, '');
-  const cleanName = (value: string): string => value
+  const cleanName = (value: string): string => value.split(ADMIN_PERSON_DETAILS)[0]
+    .replace(/\bRappresentante\s+dell['’]impresa\b/gi, '')
     .replace(/\b(?:CODICE|FISCALE|CF|P\.?\s*IVA|NOME|COGNOME|SOCIO|SOCI|TITOLARE|TITOLARI|QUOTA|QUOTE|VALORE|PERCENTUALE|DIRITTO|DIRITTI|PROPRIET[AÀ]|USUFRUTTO|NUDA|AMMONTARE|EURO|EUR)\b/gi, ' ')
     .replace(/\b[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]\b/gi, ' ')
     .replace(/\b\d{11}\b/g, ' ')
@@ -236,6 +237,40 @@ export function parseSoci(raw: string): SocioResult[] {
     ...Array.from(value.matchAll(CF_RE), m => m[1]),
     ...Array.from(value.matchAll(PIVA_RE), m => m[1]),
   ];
+  const recordName = (value: string, id: string) =>
+    id.length === 16 ? administratorNameFromText(cleanName(value), id) : nameFrom(value);
+  const rightFrom = (value: string) => {
+    const right = value.match(/(?:tipo\s+(?:di\s+)?diritto)\s*:\s*([^\n]+)/i)?.[1]?.trim();
+    return right && /^propriet[aà]['’]?\s*$/i.test(right) ? 'proprieta' : right;
+  };
+  // CCIAA riporta la quota PRIMA del titolare nelle società di capitali,
+  // e DOPO domicilio/nomina (con CF ripetuto) nelle società di persone.
+  // Delimitare i record espliciti evita di spostare importi tra due soci.
+  const nominalStarts = [...s4.matchAll(/^[ \t]*Quota\s+di\s+nominali\s*:[^\n]*/gim)];
+  const partnerStarts = [...s4.matchAll(/^[ \t]*Socio(?:[ \t]+Amministratore)?[ \t]*$/gim)];
+  const readRecords = (starts: RegExpMatchArray[], personal: boolean) => {
+    starts.forEach((start, index) => {
+      const block = s4.slice(start.index!, starts[index + 1]?.index ?? s4.length);
+      const ids = [...new Set(idMatches(block))];
+      if (ids.length !== 1) return;
+      const id = ids[0];
+      const taxOffset = block.indexOf(id);
+      const before = block.slice(0, taxOffset);
+      const name = personal
+        ? administratorNameFromText(before, id)
+        : recordName(before.split('\n').pop() || '', id)
+          || recordName(before.split('\n').slice(-2).join(' '), id);
+      if (!name) return;
+      const value = personal
+        ? block.match(/^[ \t]*(?:quota[ \t]+)?quota\s*:\s*([\d.,]+)/im)?.[1]
+        : start[0].match(/:\s*([\d.,]+)/)?.[1];
+      add(name, id, value ?? '');
+      const resultIndex = seen.get(normalizeKey(id));
+      if (resultIndex !== undefined) results[resultIndex].tipo_diritto = rightFrom(block);
+    });
+  };
+  readRecords(nominalStarts, false);
+  readRecords(partnerStarts, true);
   // Un solo record per identificativo: le finestre sovrapposte prendevano
   // la quota della riga precedente e trasformavano il CF del piè di pagina
   // in un socio della stessa società. Non attraversare mai un altro socio.
@@ -259,14 +294,14 @@ export function parseSoci(raw: string): SocioResult[] {
       if (idMatches(candidate).length) break;
       prefix.unshift(candidate);
       if (isData(candidate) || idLabel.test(candidate)) continue;
-      previousName = nameFrom(candidate);
-      break;
+      previousName = recordName(candidate, id);
+      if (previousName) break;
     }
     // Non chiamare il socio corrente con il nome del prossimo record.
     const nextHasOwnId = idMatches(lines[index + 2] ?? '').length > 0
       || (idLabel.test(lines[index + 2] ?? '') && idMatches(lines[index + 3] ?? '').length > 0);
-    const nextName = !nextHasOwnId && !idMatches(next).length && !isData(next) ? nameFrom(next) : '';
-    const inlineName = nameFrom(content);
+    const nextName = !nextHasOwnId && !idMatches(next).length && !isData(next) ? recordName(next, id) : '';
+    const inlineName = recordName(content, id);
     const nome = inlineName || previousName || nextName;
     if (!nome) return;
     const nameLine = inlineName ? content : next;
@@ -342,7 +377,7 @@ function isPersonName(s: string): boolean {
   return true;
 }
 
-const CARICA_PATTERN = String.raw`(Amministratore\s+(?:Unico|[Dd]elegato)|AMM(?:\.RE?|INISTRATORE)?\s*(?:UNICO|[Uu]nico|DELEGATO|[Dd]elegato)|Presidente(?:\s+(?:del\s+)?C(?:onsiglio|\.?D\.?A\.?))?|Consigliere(?:\s+[Dd]elegato)?|Liquidatore(?:\s+[Uu]nico)?|Direttore\s+[Gg]enerale)`;
+const CARICA_PATTERN = String.raw`(Socio\s+Amministratore|Amministratore\s+(?:Unico|[Dd]elegato)|AMM(?:\.RE?|INISTRATORE)?\s*(?:UNICO|[Uu]nico|DELEGATO|[Dd]elegato)|Presidente(?:\s+(?:del\s+)?C(?:onsiglio(?:\s+(?:di\s+)?Amministrazione)?|\.?D\.?A\.?))?|Consiglier[ea](?:\s+[Dd]elegato)?|Liquidatore(?:\s+[Uu]nico)?|Direttore\s+[Gg]enerale)`;
 
 // Non cercare nomi dentro luogo di nascita, domicilio o residenza. Questi
 // campi possono precedere il CF ed essere in maiuscolo come il nominativo.
@@ -369,8 +404,10 @@ function administratorNameMatchesTaxId(name: string, taxId: string): boolean {
 
 function administratorNameFromText(text: string, taxId?: string): string {
   const personalPart = text.split(ADMIN_PERSON_DETAILS)[0]
+    .replace(/\bRappresentante\s+dell['’]impresa\b/gi, '')
     .replace(/\b(?:CODICE\s+FISCALE|C\.?\s*F\.?|COGNOME\s+E\s+NOME|NOMINATIVO)\b/gi, ' ')
     .replace(new RegExp(CARICA_PATTERN, 'gi'), '|')
+    .replace(/^\s*socio\s*:?\s*/i, '')
     .split('|').pop()!
     .replace(/[\s:;,]+$/, '').trim();
   const words = personalPart.split(/\s+/);
@@ -384,10 +421,32 @@ function administratorNameFromText(text: string, taxId?: string): string {
 // The optional second argument remains accepted for legacy PDF callers.
 export function parseAmministratori(raw: string, sociCFs?: Set<string>): AmministratoreResult[];
 export function parseAmministratori(raw: string): AmministratoreResult[] {
-  const s5 = isolaSezione(raw,
+  const clean = stripVisuraPageFurniture(raw);
+  const headings = [...clean.matchAll(/^[ \t]*(?:\d+[\s.)-]+)?(?:Amministratori|Organo\s+amministrativo|Organi\s+sociali|Soci\s+e\s+titolari\s+di\s+cariche\s+o\s+qualifiche|Esponenti\s*,?\s*Consiglio\s+di\s+amministrazione)[^\n]*$/gim)]
+    .filter(match => !/\.{4,}/.test(match[0]));
+  const detailedSection = headings[headings.length - 1];
+  if (detailedSection && /Soci\s+e\s+titolari\s+di\s+cariche/i.test(detailedSection[0])) {
+    const section = clean.slice(detailedSection.index);
+    const partners = [...section.matchAll(/^[ \t]*Socio(?:[ \t]+Amministratore)?[ \t]*$/gim)];
+    if (partners.length) {
+      const administrators: AmministratoreResult[] = [];
+      partners.forEach((partner, index) => {
+        if (!/amministratore/i.test(partner[0])) return;
+        const block = section.slice(partner.index!, partners[index + 1]?.index ?? section.length);
+        const cf = block.match(new RegExp(CF_PF_RE.source, 'i'))?.[1];
+        if (!cf || administrators.some(person => person.codice_fiscale === cf)) return;
+        administrators.push({
+          nome: administratorNameFromText(block.slice(0, block.indexOf(cf)), cf) || 'N/D',
+          codice_fiscale: cf, carica: 'Socio Amministratore',
+        });
+      });
+      return administrators;
+    }
+  }
+  const s5 = (detailedSection ? clean.slice(detailedSection.index) : '') || isolaSezione(clean,
     [/(?:sezione\s+(?:V|5)\b|\b5[\s.)]\s*(?:organo\s+)?amministrat|organo\s+amministrativo|organi\s+sociali|persone\s+che\s+esercitano|esponenti\s*,?\s*consiglio\s+di\s+amministrazione)/i],
     /(?:sezione\s+(?:VI|6)\b|\b6[\s.)]\s*Sindac|titolari\s+di\s+cariche|titolare\s+effettivo|societ[aà]\s+partecipate|unit[aà]\s+locali|$)/i,
-  ) || raw;
+  ) || clean;
 
   const results: AmministratoreResult[] = [];
   const seenCFs = new Set<string>();
@@ -411,7 +470,7 @@ export function parseAmministratori(raw: string): AmministratoreResult[] {
     if (!caricaMatch) continue;
 
     seenCFs.add(cf);
-    const carica = caricaMatch[1].trim();
+    const carica = caricaMatch[1].replace(/\s+/g, ' ').trim();
     let nome = administratorNameFromText(beforeCF, cf);
     if (!nome) {
       const afterCF = s5.substring(cfm.index + cf.length, cfm.index + cf.length + 250);
@@ -429,7 +488,7 @@ export function parseAmministratori(raw: string): AmministratoreResult[] {
     const CARICA_RE = new RegExp(CARICA_PATTERN, 'gi');
     let m: RegExpExecArray | null;
     while ((m = CARICA_RE.exec(s5)) !== null) {
-      const carica = m[1].trim();
+      const carica = m[1].replace(/\s+/g, ' ').trim();
       const after = s5.substring(m.index + m[0].length, m.index + m[0].length + 400);
       const before = s5.substring(Math.max(0, m.index - 200), m.index);
       const cfMatch = after.match(/\b([A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z])\b/);
@@ -535,7 +594,13 @@ export function parseVisuraCompleta(text: string): VisuraResult {
   const telefono = (telefonoRaw && piva && telefonoRaw.replace(/[\s-]/g, '') === piva) ? undefined : telefonoRaw;
   const data_costituzione = parseDataCostituzione(flat);
   const capitale_versato = get([/[Cc]apitale\s+sociale\s+in\s+[Ee]uro\s+versato\s*[:-]?\s*(?:€\s*)?([\d.,]+)/i, /[Cc]apitale\s+(?:sociale\s+)?(?:interamente\s+)?versato\s*[:-]?\s*(?:€\s*)?([\d.,]+)/i, /[Cc]apitale\s+versato\s*[:-]?\s*(?:€\s*)?([\d.,]+)/i, /versato\s*[:-]?\s*(?:€\s*)?([\d.,]+)/i]);
-  const capitaleSocialeRaw = get([/[Cc]apitale\s+sociale\s*[:-]?\s*(?:€\s*)?([\d.,]+)/i]);
+  const capitaleSocialeRaw = get([
+    /Capitale\s+sociale\s+dichiarato[^:]*:\s*([\d.,]+)/i,
+    /capitale\s+sociale\s+in\s+Euro\s+Deliberato\s*:\s*[\d.,]+\s+Sottoscritto\s*:\s*([\d.,]+)/i,
+    /capitale\s+sociale\s+in\s+Euro\s+Sottoscritto\s*:\s*([\d.,]+)/i,
+    /Valore\s+nominale\s+dei\s+conferimenti\s+in\s+Euro\s*:?[\s]*([\d.,]+)/i,
+    /capitale\s+sociale\s*[:-]?\s*(?:€\s*)?(\d[\d.,]*)/i,
+  ]);
   // Il parser soci usa le righe per ricostruire correttamente le colonne del
   // PDF; non passare il testo appiattito, altrimenti due righe adiacenti
   // possono essere deduplicate come se fossero lo stesso socio.
@@ -556,7 +621,7 @@ export function parseVisuraCompleta(text: string): VisuraResult {
     piva,
     data_costituzione,
     forma_giuridica,
-    capitale_sociale: parseItalianNumber(capitaleSocialeRaw ?? capitale_versato),
+    capitale_sociale: parseItalianNumber(capitaleSocialeRaw),
     capitale_versato,
     codice_ateco,
     ateco_descrizione,
