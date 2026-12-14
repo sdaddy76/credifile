@@ -11,6 +11,7 @@
     "preview": "vite preview",
     "preview:dev": "npm run build && npm run preview",
     "test": "jest",
+    "test:rls": "node --test tests/uploaded-files-rls.test.js",
     "test:edge-functions": "cd supabase/edge_function && deno task test"
   },
   "dependencies": {
@@ -83,6 +84,7 @@
     "@babel/parser": "^7.28.0",
     "@babel/traverse": "^7.28.0",
     "@babel/types": "^7.28.0",
+    "@electric-sql/pglite": "0.3.14",
     "@eslint/js": "^9.9.0",
     "@tailwindcss/postcss": "^4.0.0",
     "@tailwindcss/vite": "^4.0.0",
