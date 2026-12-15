@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { renderOwnershipEmail, validateOwnershipEmail } from '../src/lib/ownershipEmail.js';
 
 // Vercel Serverless Function — Invia pratica alla banca via Resend
 // Sostituisce la Supabase Edge Function send-to-bank (BOOT_ERROR sul progetto fhieppjqlefdlanvrpik)
@@ -450,6 +451,7 @@ export default async function handler(req, res) {
       copy_only = false,
       include_report,
       force_without_relation = false,
+      ownership_snapshot,
     } = req.body;
     if (!practice_id || !bank_id) {
       return res.status(400).json({ success: false, error: 'practice_id e bank_id obbligatori' });
@@ -840,7 +842,7 @@ export default async function handler(req, res) {
 
     // 4b. Dati anagrafici estesi del cliente (storicità, forma giuridica, visura)
     let clienteExt = {};
-    if (!integrationMode && clientId) {
+    if (clientId) {
       const cExt = await fetch(
         `${SUPABASE_URL}/rest/v1/clients?id=eq.${encodeURIComponent(clientId)}&select=ragione_sociale,codice_fiscale,piva,soci,amministratori,data_costituzione,forma_giuridica,capitale_sociale,codice_ateco,ateco_descrizione,visura_json,indirizzo`,
         { headers: H },
@@ -958,9 +960,19 @@ export default async function handler(req, res) {
   ${bankRequestReason ? `<p style="margin:4px 0;font-size:13px;white-space:pre-wrap;"><strong>Motivazione:</strong> ${escapeHtml(String(bankRequestReason))}</p>` : ''}
 </div>`
       : '';
-    const partecipogrammaSection = safeSection(
-      buildOwnershipEmailSection(pratica.clients, clienteExt),
-    );
+    let partecipogrammaSection;
+    if (ownership_snapshot !== undefined) {
+      try {
+        partecipogrammaSection = renderOwnershipEmail(validateOwnershipEmail(ownership_snapshot, clientId));
+      } catch (error) {
+        return res.status(400).json({ success: false, error: error.message });
+      }
+    } else if (Array.isArray(clienteExt.visura_json?.partecipogramma_visure)
+      && clienteExt.visura_json.partecipogramma_visure.length) {
+      return res.status(409).json({ success: false, error: 'Aggiorna la pagina per includere il partecipogramma completo delle società collegate. Nessuna email inviata.' });
+    } else {
+      partecipogrammaSection = safeSection(buildOwnershipEmailSection(pratica.clients, clienteExt));
+    }
 
     const docsHtml = docLinks.length > 0
       ? docLinks.map(d =>
@@ -1440,6 +1452,7 @@ ${note ? `<p style="color:#555;margin-top:12px;"><strong>Riferimento richiesta:<
 </h3>
 <ul style="padding-left:20px;">${integrationDocumentsHtml}</ul>
 ${integrationAnswersHtml}
+${partecipogrammaSection}
 ${finSection}
 <div style="margin-top:32px;padding:14px;background:#f8fafc;border-radius:8px;font-size:12px;color:#64748b;border-left:3px solid #4f46e5;">
   ${replyContactHtml}

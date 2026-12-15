@@ -21,13 +21,15 @@ export async function invokeSendToBank(body: {
       return { data: null, error: { message: 'Sessione scaduta. Accedi nuovamente prima di inviare alla banca.' } };
     }
 
+    const { prepareOwnershipEmail } = await import('./prepareOwnershipEmail');
+    const ownershipSnapshot = await prepareOwnershipEmail(body.practice_id);
     const res = await fetch('/api/send-to-bank', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${accessToken}`,
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, ownership_snapshot: ownershipSnapshot }),
     });
     const raw = await res.text();
     let json: Record<string, unknown> = {};

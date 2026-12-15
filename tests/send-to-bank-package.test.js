@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readAllPackageRows, resolveDocumentSender } from '../api/send-to-bank.js';
+import { ownershipSnapshot } from './ownership-email.test.js';
 
 test('mittente documentale: daddino.com sostituisce il dominio precedente', () => {
   assert.equal(resolveDocumentSender({}), 'Credifile <docflow@daddino.com>');
@@ -137,6 +138,9 @@ test('pacchetto documentale e situazione finanziamenti, senza servizi reali', as
         if (options.financingError) return json({ message: 'database unavailable' }, false);
         return json(options.emptyFinancing ? [] : [financingRow]);
       }
+      if (path.endsWith('/clients')) return json([{
+        visura_json: options.relatedVisure ? { partecipogramma_visure: [{}] } : {},
+      }]);
       return json([]);
     };
     const res = responseMock();
@@ -149,6 +153,32 @@ test('pacchetto documentale e situazione finanziamenti, senza servizi reali', as
   }
 
   try {
+    await t.test('partecipogramma completo in banca, copie, archivio e integrazioni senza email reali', async () => {
+      for (const body of [
+        {},
+        { copy_only: true, copy_to: 'copy@example.invalid' },
+        { include_report: false, force_without_relation: true },
+        { integration_request_id: 'integration-test' },
+      ]) {
+        const result = await send({ ...body, ownership_snapshot: ownershipSnapshot });
+        assert.equal(result.res.statusCode, 200);
+        assert.equal(result.emails.length, 2);
+        for (const email of result.emails) {
+          assert.match(email.html, /Partecipogramma societario completo/);
+          assert.match(email.html, /Holding di prova/);
+          assert.match(email.html, /Socio Amministratore/);
+          assert.match(email.html, /80%\*/);
+        }
+      }
+    });
+    await t.test('nessuna email con snapshot errato o vecchio client che omette le visure collegate', async () => {
+      const invalid = await send({ ownership_snapshot: { ...ownershipSnapshot, client_id: 'other-client' } });
+      assert.equal(invalid.res.statusCode, 400);
+      assert.equal(invalid.emails.length, 0);
+      const missing = await send({}, { relatedVisure: true });
+      assert.equal(missing.res.statusCode, 409);
+      assert.equal(missing.emails.length, 0);
+    });
     await t.test('legge tutte le pagine e non accetta errori sulle pagine successive', async () => {
       const originalFetch = globalThis.fetch;
       const offsets = [];
